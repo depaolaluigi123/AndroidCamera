@@ -4,12 +4,15 @@
  * Receives binary ACUS frames from the phone over ADB forward (USB debug)
  * and feeds a v4l2loopback node so the phone appears as a real webcam in OBS.
  *
- * The phone listens on 127.0.0.1:PORT; we map host localhost:PORT → device:PORT
- * with `adb forward` (more reliable than `adb reverse` on many ROMs).
+ * The phone listens on 127.0.0.1:PORT; we map a host port → device:PORT with
+ * `adb forward` (more reliable than `adb reverse` on many ROMs). The host port
+ * is picked by adb (`adb forward tcp:0 tcp:PORT`) so every driver instance
+ * owns its own forward: two phones on the same device port never share (and
+ * steal) one host port.
  *
  * Usage:
- *   acus_driver --probe --serial SERIAL --port 8080
- *   acus_driver --serial SERIAL --port 8080 --device /dev/videoN
+ *   acus_driver --probe --serial SERIAL --port 2743
+ *   acus_driver --serial SERIAL --port 2743 --device /dev/videoN
  */
 
 #define _GNU_SOURCE
@@ -20,6 +23,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <linux/videodev2.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -35,12 +39,30 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#define ACUS_DEFAULT_PORT 2743
+
+/* Consecutive failed writes to the loopback before giving up. */
+#define MAX_WRITE_FAILURES 200
+
 static volatile sig_atomic_t g_running = 1;
 
 static void on_signal(int sig)
 {
     (void)sig;
     g_running = 0;
+}
+
+/* Install on_signal WITHOUT SA_RESTART: a SIGTERM must interrupt a blocking
+ * read() on the phone socket instead of being restarted transparently. */
+static void install_signal_handlers(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
 }
 
 static uint16_t rd_be16(const uint8_t *p)
@@ -63,7 +85,7 @@ static int read_full(int fd, void *buf, size_t len)
         if (n == 0)
             return -1;
         if (n < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR && g_running)
                 continue;
             return -1;
         }
@@ -79,7 +101,7 @@ static int write_full(int fd, const void *buf, size_t len)
     while (sent < len) {
         ssize_t n = write(fd, p + sent, len - sent);
         if (n < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR && g_running)
                 continue;
             return -1;
         }
@@ -109,59 +131,155 @@ static const char *find_adb(void)
     return "adb";
 }
 
-static int run_adb(const char *adb, char *const argv[])
+static int wait_child(pid_t pid)
 {
-    pid_t pid = fork();
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        execvp(adb, argv);
-        _exit(127);
-    }
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0)
-        return -1;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return -1;
+    }
     if (WIFEXITED(status))
         return WEXITSTATUS(status);
     return -1;
 }
 
-static int adb_forward(const char *adb, const char *serial, int port, bool remove)
+/* Run adb capturing its stdout into out (NUL-terminated, truncated to fit).
+ * Capturing is not optional: recent adb versions print the forwarded port on
+ * stdout, which would otherwise end up in the middle of the --probe JSON. */
+static int run_adb(const char *adb, char *const argv[], char *out, size_t out_len)
 {
-    char port_arg[64];
-    snprintf(port_arg, sizeof(port_arg), "tcp:%d", port);
-    if (remove) {
-        char *argv[] = {
-            (char *)adb, "-s", (char *)serial, "forward", "--remove", port_arg, NULL
-        };
-        return run_adb(adb, argv);
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
     }
-    /* host:port → device:port (phone ACUS server) */
-    char *argv[] = {
-        (char *)adb, "-s", (char *)serial, "forward", port_arg, port_arg, NULL
-    };
-    return run_adb(adb, argv);
+    if (pid == 0) {
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        execvp(adb, argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t got = 0;
+    for (;;) {
+        char tmp[256];
+        ssize_t n = read(pfd[0], tmp, sizeof(tmp));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        size_t room = out_len - 1 - got;
+        size_t take = (size_t)n < room ? (size_t)n : room;
+        memcpy(out + got, tmp, take);
+        got += take;
+    }
+    out[got] = '\0';
+    close(pfd[0]);
+    return wait_child(pid);
 }
 
-static int connect_localhost(int port)
+/* Forward a host port to the phone's device:PORT and return the host port,
+ * or -1 on failure. The host port is allocated by adb (`tcp:0`) so it is
+ * private to this process; adb releases without tcp:0 support fall back to
+ * the legacy shared mapping host:PORT → device:PORT (*owned is then false). */
+static int adb_forward_open(const char *adb, const char *serial, int port, bool *owned)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
-        return -1;
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
-        return -1;
+    char out[128];
+    char remote[32];
+    snprintf(remote, sizeof(remote), "tcp:%d", port);
+    char *argv_auto[] = {
+        (char *)adb, "-s", (char *)serial, "forward", "tcp:0", remote, NULL
+    };
+    if (run_adb(adb, argv_auto, out, sizeof(out)) == 0) {
+        char *end = NULL;
+        long host_port = strtol(out, &end, 10);
+        if (end != out && host_port > 0 && host_port <= 65535) {
+            *owned = true;
+            return (int)host_port;
+        }
     }
+    char *argv_same[] = {
+        (char *)adb, "-s", (char *)serial, "forward", remote, remote, NULL
+    };
+    if (run_adb(adb, argv_same, out, sizeof(out)) != 0)
+        return -1;
+    *owned = false;
+    return port;
+}
+
+static void adb_forward_close(const char *adb, const char *serial, int host_port)
+{
+    char out[128];
+    char local[32];
+    snprintf(local, sizeof(local), "tcp:%d", host_port);
+    char *argv[] = {
+        (char *)adb, "-s", (char *)serial, "forward", "--remove", local, NULL
+    };
+    run_adb(adb, argv, out, sizeof(out));
+}
+
+static int connect_host(const char *host, int port)
+{
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, port_s, &hints, &res) != 0)
+        return -1;
+
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0)
+            continue;
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
+            break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
     return fd;
+}
+
+/* Print s as a JSON string literal (the device name is user-controlled). */
+static void json_print_string(FILE *f, const char *s)
+{
+    fputc('"', f);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+        case '"':
+            fputs("\\\"", f);
+            break;
+        case '\\':
+            fputs("\\\\", f);
+            break;
+        case '\n':
+            fputs("\\n", f);
+            break;
+        case '\r':
+            fputs("\\r", f);
+            break;
+        case '\t':
+            fputs("\\t", f);
+            break;
+        default:
+            if (*p < 0x20)
+                fprintf(f, "\\u%04x", *p);
+            else
+                fputc(*p, f);
+        }
+    }
+    fputc('"', f);
 }
 
 typedef struct {
@@ -346,6 +464,90 @@ static int v4l2_open_and_format(const char *device, int width, int height, int f
     return fd;
 }
 
+/* Copy FRME payloads from the phone socket to the loopback until EOF, a
+ * signal or an error. Returns the process exit code (0 = stream ended). */
+static int stream_frames(int sock, int vfd, const acus_info_t *info, const char *device)
+{
+    int rc = 0;
+    /* YUV frames have exactly the I420 size announced by the handshake. JPEG
+     * frames vary — we pick a generous upper bound (8 MB) that still rejects
+     * nonsense traffic. */
+    const size_t expected = (size_t)info->width * (size_t)info->height * 3 / 2;
+    const size_t max_frame = info->jpeg ? (8u * 1024u * 1024u) : expected;
+    size_t frame_cap = expected + 4096;
+    uint8_t hdr[12];
+    int write_failures = 0;
+    uint8_t *frame = malloc(frame_cap);
+    if (!frame)
+        return 6;
+
+    while (g_running) {
+        if (read_full(sock, hdr, sizeof(hdr)) != 0)
+            break;
+        if (memcmp(hdr, FRME_MAGIC, 4) != 0) {
+            fprintf(stderr, "Bad frame magic\n");
+            rc = 7;
+            break;
+        }
+        uint32_t seq = rd_be32(hdr + 4);
+        uint32_t size = rd_be32(hdr + 8);
+        (void)seq;
+        if (!info->jpeg && size != expected) {
+            /* The loopback format was negotiated from the handshake: a
+             * different I420 size means the phone changed resolution and a
+             * new handshake (= a new connection) is needed. Writing the
+             * frame anyway would only produce a torn image. */
+            fprintf(stderr,
+                    "Frame size %u does not match the handshake %ux%u "
+                    "(%zu bytes): reconnect needed\n",
+                    size, info->width, info->height, expected);
+            rc = 7;
+            break;
+        }
+        if (size == 0 || size > max_frame) {
+            fprintf(stderr, "Invalid frame size %u\n", size);
+            rc = 7;
+            break;
+        }
+        if (size > frame_cap) {
+            uint8_t *nbuf = realloc(frame, size);
+            if (!nbuf) {
+                rc = 6;
+                break;
+            }
+            frame = nbuf;
+            frame_cap = size;
+        }
+        if (read_full(sock, frame, size) != 0)
+            break;
+
+        /* YUV: exactly one I420 frame. JPEG: forward the whole payload as-is
+         * (the loopback node is MJPEG-aware and we trust the FRME size). */
+        if (write_full(vfd, frame, size) != 0) {
+            int err = errno;
+            if (!g_running)
+                break;
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                usleep(2000);
+                continue;
+            }
+            /* Device busy (e.g. format change) — keep trying briefly, but a
+             * permanent error must not leave a "live" driver feeding nothing. */
+            if (++write_failures >= MAX_WRITE_FAILURES) {
+                fprintf(stderr, "Writing to %s keeps failing: %s\n",
+                        device, strerror(err));
+                rc = 8;
+                break;
+            }
+            usleep(5000);
+            continue;
+        }
+        write_failures = 0;
+    }
+    free(frame);
+    return rc;
+}
+
 static void usage(const char *argv0)
 {
     fprintf(stderr,
@@ -355,18 +557,19 @@ static void usage(const char *argv0)
             "\n"
             "Options:\n"
             "  --probe          Read handshake and print JSON, then exit\n"
-            "  --serial SERIAL  ADB device serial\n"
-            "  --port PORT      Phone ACUS port (default 8080)\n"
+            "  --serial SERIAL  ADB device serial (not needed with --no-forward)\n"
+            "  --port PORT      Phone ACUS port (default %d)\n"
             "  --device PATH    v4l2loopback device to feed\n"
             "  --adb PATH       adb binary (default: auto)\n"
-            "  --no-forward     Do not run adb forward\n"
+            "  --no-forward     Do not run adb forward: connect to HOST:PORT\n"
             "  --host HOST      Connect host (default 127.0.0.1)\n"
             "\n"
             "The driver negotiates ACUS Protocol v1 with the phone; JPEG\n"
             "compression is picked up automatically and the v4l2loopback\n"
             "node is configured accordingly (V4L2_PIX_FMT_MJPEG for JPEG\n"
-            "streams).\n",
-            argv0, argv0);
+            "streams). The adb forward uses a host port picked by adb and is\n"
+            "removed on exit.\n",
+            argv0, argv0, ACUS_DEFAULT_PORT);
 }
 
 int main(int argc, char **argv)
@@ -375,7 +578,7 @@ int main(int argc, char **argv)
     const char *device = NULL;
     const char *adb = NULL;
     const char *host = "127.0.0.1";
-    int port = 8080;
+    int port = ACUS_DEFAULT_PORT;
     bool probe = false;
     bool do_forward = true;
 
@@ -423,7 +626,7 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!serial || port <= 0 || port > 65535) {
+    if ((do_forward && (!serial || !serial[0])) || port <= 0 || port > 65535) {
         usage(argv[0]);
         return 1;
     }
@@ -434,32 +637,39 @@ int main(int argc, char **argv)
     if (!adb)
         adb = find_adb();
 
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
-    signal(SIGPIPE, SIG_IGN);
+    install_signal_handlers();
 
+    /* Host port to connect to: the one adb allocated for us, or --port as-is
+     * when the caller manages the forward (--no-forward). */
+    int host_port = port;
+    bool own_forward = false;
     if (do_forward) {
-        if (adb_forward(adb, serial, port, false) != 0) {
+        host_port = adb_forward_open(adb, serial, port, &own_forward);
+        if (host_port < 0) {
             fprintf(stderr, "adb forward failed (adb=%s serial=%s port=%d)\n",
                     adb, serial, port);
             return 2;
         }
     }
 
-    /* Retry connect briefly — phone service may still be binding. */
+    int rc = 0;
     int sock = -1;
+    int vfd = -1;
+
+    /* Retry connect briefly — phone service may still be binding. */
     int max_attempts = probe ? 8 : 40;
     for (int attempt = 0; attempt < max_attempts && g_running; attempt++) {
-        sock = connect_localhost(port);
+        sock = connect_host(host, host_port);
         if (sock >= 0)
             break;
         usleep(probe ? 100000 : 250000);
     }
     if (sock < 0) {
-        fprintf(stderr, "Cannot connect to %s:%d via ADB forward. "
+        fprintf(stderr, "Cannot connect to %s:%d%s. "
                         "Is the phone streaming in USB Device mode?\n",
-                host, port);
-        return 3;
+                host, host_port, do_forward ? " via ADB forward" : "");
+        rc = 3;
+        goto out;
     }
 
     /* Fail fast when an HTTP server is listening instead of ACUS. */
@@ -474,8 +684,8 @@ int main(int argc, char **argv)
     memset(&info, 0, sizeof(info));
     if (read_handshake(sock, &info) != 0) {
         fprintf(stderr, "ACUS handshake failed\n");
-        close(sock);
-        return 4;
+        rc = 4;
+        goto out;
     }
 
     if (probe) {
@@ -484,100 +694,48 @@ int main(int argc, char **argv)
         /* jpeg_quality is meaningful iff JPEG; for YUV the phone sends 0 and
          * the GUI shows "-". */
         unsigned short jpeg_q = info.jpeg ? info.jpeg_quality : 0;
+        printf("{\"deviceName\":");
+        json_print_string(stdout, info.name);
         printf(
-            "{\"deviceName\":\"%s\",\"width\":%u,\"height\":%u,"
+            ",\"width\":%u,\"height\":%u,"
             "\"outputWidth\":%u,\"outputHeight\":%u,\"fps\":%u,"
             "\"rotation\":%u,\"pixelFormat\":\"%s\",\"format\":\"%s\","
             "\"ready\":true,\"transport\":\"acus\","
             "\"protocol_version\":%d,"
             "\"jpeg_supported\":%s,"
             "\"jpeg_quality\":%u}\n",
-            info.name, info.width, info.height, info.width, info.height,
+            info.width, info.height, info.width, info.height,
             info.fps ? info.fps : 30, info.rotation, pix, fmt,
             ACUS_VERSION,
             info.jpeg ? "true" : "false",
             jpeg_q);
         fflush(stdout);
-        close(sock);
-        return 0;
+        goto out;
     }
 
-    {
-        const char *jpeg_tag = info.jpeg ? " (JPEG q=%u)" : "";
-        fprintf(stderr,
-                "ACUS connected: %s %ux%u@%u → %s",
-                info.name, info.width, info.height,
-                info.fps ? info.fps : 30, device);
-        if (info.jpeg)
-            fprintf(stderr, jpeg_tag, info.jpeg_quality);
-        fprintf(stderr, "\n");
-    }
+    fprintf(stderr, "ACUS connected: %s %ux%u@%u → %s",
+            info.name, info.width, info.height,
+            info.fps ? info.fps : 30, device);
+    if (info.jpeg)
+        fprintf(stderr, " (JPEG q=%u)", info.jpeg_quality);
+    fprintf(stderr, "\n");
 
-    int vfd = v4l2_open_and_format(device, info.width, info.height,
-                                   info.fps ? info.fps : 30, info.jpeg);
+    vfd = v4l2_open_and_format(device, info.width, info.height,
+                               info.fps ? info.fps : 30, info.jpeg);
     if (vfd < 0) {
-        close(sock);
-        return 5;
+        rc = 5;
+        goto out;
     }
 
-    /* YUV frames are fixed size (w*h*3/2). JPEG frames vary — we pick a
-     * generous upper bound (8 MB) that still rejects nonsense traffic. */
-    const size_t expected = (size_t)info.width * (size_t)info.height * 3 / 2;
-    const size_t max_frame =
-        info.jpeg ? (8u * 1024u * 1024u) : (expected + 1024u * 1024u);
-    uint8_t hdr[12];
-    uint8_t *frame = malloc(expected + 4096);
-    if (!frame) {
-        close(vfd);
-        close(sock);
-        return 6;
-    }
-
-    while (g_running) {
-        if (read_full(sock, hdr, sizeof(hdr)) != 0)
-            break;
-        if (memcmp(hdr, FRME_MAGIC, 4) != 0) {
-            fprintf(stderr, "Bad frame magic\n");
-            break;
-        }
-        uint32_t seq = rd_be32(hdr + 4);
-        uint32_t size = rd_be32(hdr + 8);
-        (void)seq;
-        if (size == 0 || size > max_frame) {
-            fprintf(stderr, "Invalid frame size %u\n", size);
-            break;
-        }
-        if (size > expected + 4096) {
-            uint8_t *nbuf = realloc(frame, size);
-            if (!nbuf)
-                break;
-            frame = nbuf;
-        }
-        if (read_full(sock, frame, size) != 0)
-            break;
-
-        size_t write_size = size;
-        /* For YUV we clamp writes to the exact I420 size in case the phone
-         * mistakenly appended alignment bytes. For JPEG we forward the whole
-         * payload as-is: the loopback node is MJPEG-aware and we trust the
-         * size reported in the FRME header. */
-        if (!info.jpeg && write_size != expected) {
-            if (write_size > expected)
-                write_size = expected;
-        }
-        if (write_full(vfd, frame, write_size) != 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                usleep(2000);
-                continue;
-            }
-            /* Device busy (e.g. format change) — keep trying briefly. */
-            usleep(5000);
-        }
-    }
-
-    free(frame);
-    close(vfd);
-    close(sock);
+    rc = stream_frames(sock, vfd, &info, device);
     fprintf(stderr, "acus_driver stopped\n");
-    return 0;
+
+out:
+    if (vfd >= 0)
+        close(vfd);
+    if (sock >= 0)
+        close(sock);
+    if (own_forward)
+        adb_forward_close(adb, serial, host_port);
+    return rc;
 }

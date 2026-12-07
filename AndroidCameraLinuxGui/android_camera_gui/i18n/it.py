@@ -10,8 +10,6 @@ STRINGS = Strings(
  "«Abilita webcam» crea un device V4L2 (/dev/videoN) con il nome del telefono. "
  "«Disabilita webcam» ferma solo il bridge (senza password). "
  "«Disabilita tutto» ferma tutti i bridge attivi. "
- "«Ricarica dispositivi» ricostruisce i nodi v4l2loopback (password root; "
- "chiudi/stacca i consumatori V4L2 se il modulo è in uso). "
  "«Anteprima in-app» apre una finestra di anteprima live (senza browser)."
  ),
  status_ready="Pronto",
@@ -19,6 +17,7 @@ STRINGS = Strings(
  status_phones_one="{n} telefono con servizio attivo",
  status_phones_many="{n} telefoni con servizio attivo",
  status_enabling="Abilitazione «{name}»…",
+ status_enabling_all="Abilitazione di {n} dispositivo/i…",
  status_disabling="Disabilitazione «{name}»…",
  status_reloading_devices="Ricarica dispositivi V4L2…",
  status_opening_preview="Apertura anteprima live di «{name}»…",
@@ -120,8 +119,8 @@ STRINGS = Strings(
  dialog_disable_title="Disabilita",
  dialog_disable_body=(
  "Disabilitare «{name}»?\n\n"
- "Verrà fermato solo il bridge ffmpeg. "
- "I nodi /dev/video* non vengono ricreati (usa «Ricarica dispositivi» se serve)."
+ "Verrà fermato solo il bridge (ffmpeg / acus_driver): "
+ "il nodo /dev/videoN resta disponibile."
  ),
  dialog_reload_title="Ricarica dispositivi",
  dialog_reload_body=(

@@ -32,7 +32,7 @@ The primary use case is turning a phone in USB Device mode into a Linux V4L2 (Vi
 
 ```
 ┌─────────────────────────┐          adb forward           ┌──────────────────────┐
-│  Android Phone          │  USB debug  tcp:PORT  tcp:PORT │  Linux PC            │
+│  Android Phone          │  USB debug  tcp:0 -> tcp:PORT  │  Linux PC            │
 │                         │ ◄─────────────────────────────────►                 │
 │  ┌───────────────────┐  │                                   │  ┌─────────────┐  │
 │  │ UsbDeviceStream   │  │                                   │  │ acus_driver │  │
@@ -52,8 +52,8 @@ The primary use case is turning a phone in USB Device mode into a Linux V4L2 (Vi
 **Transport chain:**
 1. Phone: `FrameBroker` captures camera frames in I420 format.
 2. Phone: `UsbDeviceStreamServer` binds to `127.0.0.1:PORT` (localhost only) and streams raw ACUS frames over TCP.
-3. USB: `adb forward tcp:PORT tcp:PORT` tunnels the TCP connection over the USB debug bridge.
-4. Linux: `acus_driver` connects to `localhost:PORT`, receives ACUS frames, and writes I420 data to a V4L2 loopback device (`/dev/videoN`).
+3. USB: `adb forward tcp:0 tcp:PORT` tunnels the TCP connection over the USB debug bridge. `tcp:0` lets adb pick a free host port, private to each driver / probe / preview connection, so phones that all listen on the same device port never share (and re-point) one host port.
+4. Linux: `acus_driver` connects to that host port on `localhost`, receives ACUS frames, and writes them (I420 or JPEG) to a V4L2 loopback device (`/dev/videoN`); the forward is removed on exit.
 5. Linux: Applications (OBS, ffmpeg, etc.) consume the device as a standard V4L2 webcam.
 
 ---
@@ -111,7 +111,7 @@ Each incoming frame from the camera is wrapped in an ACUS frame envelope:
 │ Offset     │ Size        │ Field                          │
 ├────────────┼─────────────┼────────────────────────────────┤
 │ 0          │ 4 bytes     │ Frame magic: "FRME" (0x46 0x52 0x4D 0x45) │
-│ 4–7        │ 4 bytes     │ Sequence number (u32 BE, starts at 1) │
+│ 4–7        │ 4 bytes     │ Sequence number (u32 BE, camera frame counter) │
 │ 8–11       │ 4 bytes     │ Frame data size in bytes (u32 BE)     │
 │ 12 … 12+size-1 │ size bytes │ Frame data (format per handshake) │
 └────────────┴─────────────┴────────────────────────────────┘
@@ -126,7 +126,9 @@ Each incoming frame from the camera is wrapped in an ACUS frame envelope:
 
 - **Version 1 / JPEG compressed format** (when flags bit 0 is set):
   - Single JPEG compressed frame (size varies per frame)
-  - Sequence number still increments per frame
+  - Sequence number is the same camera frame counter as for I420
+
+**Sequence number:** this is the camera's global frame counter (`frame.sequence`), not reset per connection, so it does not start at 1 for a new client. The server sends only the latest frame, so a slow reader sees gaps (skipped frames) in the sequence; this is normal, not an error.
 
 ---
 
@@ -163,17 +165,20 @@ The driver is a single C file that implements two operational modes:
 
 ### Probe Mode (`--probe`)
 
-Performs only the handshake exchange, prints stream metadata as JSON to stdout, then exits. Used by the discovery system to detect whether a connected phone speaks ACUS.
+Performs only the handshake exchange, prints stream metadata as JSON to stdout, then exits. Handy to check by hand whether a connected phone speaks ACUS.
 
 ```bash
-./acus_driver --probe --device /dev/videoX --serial 0x1234 --port 2743
+./acus_driver --probe --serial 0x1234 --port 2743
 ```
 
 > **Keyword reference:**
-> - `--probe` — Attiva la modalità "probe": esegue solo l'handshake con il dispositivo ACUS, stampa i metadati dello stream come JSON su stdout e termina. Usata dal sistema di discovery per verificare se un telefono connesso supporta ACUS.
-> - `--device /dev/videoX` — Specifica il percorso del dispositivo V4L2 loopback su cui scrivere i frame (necessario anche in modalità probe per stabilire il contesto del dispositivo).
-> - `--serial 0x1234` — Identificatore seriale del dispositivo ADB (ottenibile con `adb devices -l`). Permette al driver di comunicare con lo specifico telefono quando più dispositivi sono connessi.
-> - `--port 2743` — Porta TCP su cui il server ACUS (lato Android) è in ascolto. Il valore predefinito e consigliato è `2743`.
+> - `--probe` — "probe" mode: performs only the handshake with the ACUS server, prints the stream metadata as JSON on stdout and exits. No `/dev/videoN` is needed.
+> - `--serial 0x1234` — ADB serial of the device (see `adb devices -l`), so the driver talks to the right phone when several are connected.
+> - `--port 2743` — TCP port of the ACUS server on the phone (default `2743`).
+> - `--adb PATH` — adb binary to use (the GUI passes its own copy).
+> - `--no-forward` / `--host HOST` — skip `adb forward` and connect to `HOST:PORT` directly.
+
+The GUI's discovery does not call the C probe: it performs the same handshake in Python (`acus_driver.probe`).
 
 Output example (YUV — the user picked raw I420):
 ```json
@@ -193,16 +198,17 @@ emits) spellings.
 
 Full streaming mode:
 
-1. Sets up `adb forward` to tunnel `tcp:PORT` on localhost to the device's `localhost:PORT`.
-2. Opens a TCP socket to `127.0.0.1:PORT` with `TCP_NODELAY`.
+1. Runs `adb forward tcp:0 tcp:PORT` (adb picks a free host port, private to this driver instance) to tunnel to the device's `localhost:PORT`; the forward is removed on exit.
+2. Opens a TCP socket to `127.0.0.1` on the host port allocated by `adb forward tcp:0` (the phone side stays `PORT`) with `TCP_NODELAY`.
 3. Reads and validates the ACUS handshake: checks for magic "ACUS" and accepts **only version 1**. Anything else is refused (returns an error / `probe` JSON absent). The flags-driven trailing bytes are read exactly as the flags claim (none or 1 byte), never a fixed pair.
 4. Opens the V4L2 loopback device and ioctls `VIDIOC_S_FMT` to set the capture format to `V4L2_PIX_FMT_YUV420` (raw YUV users) or `V4L2_PIX_FMT_MJPEG` with a `V4L2_PIX_FMT_JPEG` fallback (JPEG users) at the announced resolution.
 5. Reads frame envelopes in a loop: reads 12-byte header, validates "FRME" magic, reads the announced number of bytes, writes to the V4L2 device.
-   - For JPEG frames, either passes through to V4L2 (if format is JPEG) or decompresses to YUV420.
-6. Installs `SIGINT` and `SIGTERM` handlers for clean shutdown.
+   - JPEG frames are passed through as-is (the loopback node is configured as MJPEG); the driver never decompresses them.
+   - I420 frames must have exactly the size announced by the handshake; a different size means the phone changed resolution, and the driver exits (a new connection/handshake is needed).
+6. Installs `SIGINT` and `SIGTERM` handlers (without `SA_RESTART`, so a blocked read is interrupted) for a prompt, clean shutdown.
 
 ```bash
-./acus_driver --device /dev/videoX --serial 0x1234 --port 2743
+./acus_driver --device /dev/videoX --serial 0x1234 --port 2743 [--adb /path/to/adb]
 ```
 
 > **Nota:** La modalità device è la modalità completa di streaming. Il driver configura automaticamente il forward ADB, si connette al server ACUS e scrive i frame I420 sul dispositivo V4L2 specificato. Per i dettagli sulle singole keyword, vedere la sezione [Probe Mode](#probe-mode---probe) sopra.
@@ -232,8 +238,8 @@ A local HTTP/WebSocket server that bridges the ACUS binary stream to browser-bas
 
 | Endpoint          | Description                                              |
 |--------------------|----------------------------------------------------------|
-| `GET /stream.info` | Returns JSON metadata: `{width, height, fps, name, protocol_version, jpeg_supported}` |
-| `GET /stream.yuv`  | Returns raw I420 bytes for the current frame (one shot)  |
+| `GET /stream.info` | Returns JSON metadata: `{deviceName, width, height, fps, format, protocolVersion, jpegSupported, jpegQuality, …}` |
+| `GET /stream.yuv`  | Continuous raw stream of the phone's frames (I420 for YUV phones; alias `/stream.video`) |
 | `GET /stream.mjpeg`| Returns MJPEG stream for browser preview                 |
 | `GET /acus/ws`     | WebSocket endpoint for live streaming preview            |
 
@@ -251,7 +257,7 @@ A local HTTP/WebSocket server that bridges the ACUS binary stream to browser-bas
 
 The device discovery system probes phones in a specific order, trying faster/more reliable transports first:
 
-1. **ACUS (USB Device mode)** — `adb forward` + ACUS. Tried first because it works without WiFi and with USB debugging alone. If the `acus_driver --probe` call succeeds, the device is marked with transport label `"USB Device (ACUS)"`.
+1. **ACUS (USB Device mode)** — `adb forward` + ACUS. Tried first because it works without WiFi and with USB debugging alone. If the ACUS handshake (`acus_driver.probe` in Python) succeeds, the device is marked with transport label `"USB Device (ACUS)"`.
 2. **USB Tethering + HTTP** — If ACUS fails, tries the phone's HTTP server endpoint via an `adb forward` HTTP tunnel, with a fallback to direct HTTP over USB tethering.
 
 This priority ordering means a phone connected via USB will always use the ACUS transport if available, falling back to HTTP only if ACUS is not running on the phone.
@@ -266,7 +272,7 @@ ACUS prioritizes **low latency and minimal overhead**. HTTP adds significant per
 
 ### Why I420 (YUV420) and not a compressed format like JPEG or H.264?
 
-The phone is already capturing in YUV format from the camera API. Transmitting raw YUV avoids the CPU cost of encoding and the latency of compression. The `adb forward` tunnel has enough bandwidth for 1080p@30fps raw YUV (`1920×1080×1.5 = ~3MB per frame ≈ 720 Mbps`), which is within USB 2.0 High Speed capability for short bursts. For higher resolutions or frame rates over USB 2.0, the driver and broker support adaptive frame dropping.
+The phone is already capturing in YUV format from the camera API. Transmitting raw YUV avoids the CPU cost of encoding and the latency of compression. Raw YUV is bandwidth-hungry: 1080p@30fps needs `1920×1080×1.5 ≈ 3.1 MB per frame ≈ 750 Mbit/s`, more than USB 2.0 High Speed (480 Mbit/s); 720p@30 needs ≈ 330 Mbit/s. The phone server always sends the latest frame once the previous write completes, so on a slow link frames are simply skipped (lower effective FPS). Use JPEG or a lower resolution when the link is the bottleneck.
 
 **Protocol v1** also optionally supports JPEG compression, useful for WiFi/LAN streaming where bandwidth is more constrained. This allows trading quality for framerate based on network conditions.
 
@@ -315,10 +321,10 @@ When the JPEG flag is set in the handshake:
 - A C compiler (gcc or clang)
 - `make`
 - V4L2 kernel headers (`linux/videodev2.h`)
-- `adb` in PATH
-- Optional: `v4l2loopback` kernel module (`modprobe v4l2loopback`)
+- `adb` (passed with `--adb`; otherwise `$ANDROID_HOME`, `~/Android/Sdk/platform-tools`, `/usr/bin`, `PATH`)
+- `v4l2loopback` kernel module (loaded by `run.sh`)
 
 ### Python GUI side
-- Python 3
-- `pyzmq` (for WebSocket proxy)
-- Android `adb` Python bindings (via `adb_shell` or similar)
+- Python 3.10+ (standard library + `tkinter`)
+- Pillow (in-app preview; installed by `run.sh`)
+- the `adb` binary (bundled copy in `android_camera_gui/bin/`, downloaded automatically when missing)

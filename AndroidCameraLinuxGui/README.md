@@ -12,21 +12,22 @@ GitHub Projects/
 
 ## What it does
 
-1. Lists phones connected via USB (ADB) with the **webcam service active**
-2. Shows the **name** set in the app, resolution and FPS
-3. With **Enable for OBS** creates a V4L2 webcam with that name:
-   - **USB Tethering / IP**: `curl` + `ffmpeg` from the YUV HTTP stream
+1. Lists the phones with an **active webcam service**: over USB (ADB: USB Device, USB Tethering, `adb forward`) and over Wi‑Fi (scan of `192.168.1.0/24` on port 2743, or **Add IP source**)
+2. Shows the **name** set in the app, endpoint, resolution, FPS and format (YUV / JPEG)
+3. **Enable webcam** publishes the phone as a V4L2 webcam `/dev/videoN`:
+   - **USB Tethering / IP**: `curl` + `ffmpeg` from the HTTP stream (YUV or MJPEG)
    - **USB Device**: `AndroidCameraUsbDriver` driver (`acus_driver`) via `adb forward` (no HTTP)
-4. With **Disable** stops the bridge for that phone (no password / no `modprobe`)
-5. With **Reload devices** reconstructs the `/dev/video*` nodes from the state (root password)
-6. In OBS: **Sources → Video Capture Device (V4L2)** → select the phone name
+4. **Disable webcam** stops the bridge for that phone (no password / no `modprobe`)
+5. A watchdog disables phones that stop streaming on their own (after 5 s)
+6. In OBS: **Sources → Video Capture Device (V4L2)** → select the `/dev/videoN` shown in the **OBS** column
 
 ## Requirements
 
-- Python 3.10+ with `tkinter` (`python3-tk` on Debian/Ubuntu)
-- `adb` (Android platform-tools)
-- `v4l2loopback-dkms`, `ffmpeg`, `curl`
-- Root permissions when `modprobe` is needed (**Enable for OBS** if nodes need to be created, or **Reload devices**) via `sudo` or `pkexec`
+- Python 3.10+ with `tkinter` (`python3-tk`) and `python3-venv`; **Pillow** is installed by `run.sh` into the `.venv` venv
+- `adb`: the GUI uses its own copy in `android_camera_gui/bin/adb` (downloaded from the official platform-tools when missing)
+- `v4l2loopback-dkms`, `v4l-utils` (`v4l2-ctl`), `ffmpeg`, `curl`, `psmisc` (`fuser`)
+- `build-essential` to build `acus_driver` (done by `run.sh`)
+- Root permissions only at startup, when `run.sh` has to load `v4l2loopback` (`sudo`); at runtime the GUI never runs `modprobe`
 
 ## Launch
 
@@ -54,48 +55,38 @@ python3 -m android_camera_gui
 1. On the phone: open AndroidCamera Webcam, set a unique name, choose the mode
    (**USB Tethering**, **USB Device** or **IP**) and start the service
 2. Connect the phone in USB debug mode and authorize the PC  
-   (for **USB Device** tethering is not required nor is Wi‑Fi)
-3. In the GUI press **Refresh**, select the phone, **Enable for OBS**
-4. In OBS select the webcam with the phone name (source **Video Capture Device (V4L2)**)
+   (for **USB Device** neither tethering nor Wi‑Fi is required)
+3. In the GUI press **Refresh**, select the phone, **Enable webcam**
+4. In OBS select the `/dev/videoN` shown in the **OBS** column (source **Video Capture Device (V4L2)**)
 
-**Live preview:** with a phone selected, the **In-app preview** button opens a preview window directly inside the GUI (Pillow). No more Vue.js / external browser server required.
+**Live preview:** with a phone selected, the **In-app preview** button opens a preview window directly inside the GUI (Pillow). When the phone is already enabled the preview reads from `/dev/videoN`, so the phone does not have to send a second stream.
 
-You can enable multiple phones simultaneously (each with a different name).
+You can enable multiple phones simultaneously (each with a different name). With v4l2loopback 0.12.x there are at most 8 slots.
 
-After a stop/start of the service on the phone, or after a resolution/FPS/orientation change in the app, press **Enable for OBS** again.
+After a stop/start of the service on the phone, or after a resolution/FPS/format change in the app, press **Enable webcam** again.
 
 ### Main buttons
 
 | Button | What it does | Root password? |
 | --- | --- | --- |
-| **Enable for OBS** | Creates/reuses the V4L2 node and starts `curl \| ffmpeg` | Only if the node needs to be created/recreated |
-| **Disable** | Stops the bridge and removes the phone from the state (`devices.tsv`). The `/dev/videoN` node may stay idle | No |
-| **Reload devices** | `modprobe -r` + `modprobe` (same root command → single password) with the webcams still in the state, then restarts the bridges. If the state is empty, it only tries to unload the module | Yes (once) |
-| **In-app preview** | Starts (once) the Vue server and opens the browser | No |
+| **Refresh** | Searches the phones again (ADB + Wi‑Fi scan) | No |
+| **Enable webcam** | Assigns/reuses a `/dev/videoN` slot and starts the bridge (`curl \| ffmpeg` or `acus_driver`) | No |
+| **Disable Webcam** | Stops the bridge and removes the phone from the state (`devices.tsv`). If a consumer (e.g. OBS) still holds the node open, the slot stays reserved for that phone | No |
+| **Enable all** | Enables every phone in the list (one endpoint per phone, USB preferred) | No |
+| **Disable all** | Stops every active bridge | No |
+| **Add IP source** | Manually adds a phone reachable over the network (`IP:port`) | No |
+| **In-app preview** | Opens the live preview window (enabling the phone first if needed) | No |
 
-**When to use Reload devices:** after having disabled one or more phones and you want to clean up orphaned nodes / align `v4l2loopback` with the state; or if `/dev/video*` are in an inconsistent state. If OBS holds the devices open, detach or close the V4L2 sources before pressing the button.
+### What the **Enable webcam** button does
 
-### What the **Enable for OBS** button does
+1. **Re-checks the phone right now** (USB Device/ACUS or HTTP): the list may be stale after a mode switch in the app.
+2. **Reads the real stream format** (`/stream.info` or ACUS handshake): resolution, FPS, YUV/JPEG, quality.
+3. **Same phone already active with the same format** → nothing is touched.
+4. **Picks the slot**: reuses the phone's `/dev/videoN` when the format is the same; if the format changed and the old node is still open by a consumer (e.g. OBS), that node is left alone and a new slot is used; otherwise it takes the first free v4l2loopback slot. Real webcams are never used.
+5. **Sets the format** on the loopback (`v4l2-ctl`, `keep_format`/`sustain_framerate`) and starts the bridge; if the slot does not work it tries the next free one.
+6. **Verifies** that the loopback reports the expected resolution and that `/dev/videoN` produces frames (or that the bridge is running and the device is already in use by a consumer).
 
-Sequence executed by the GUI (OBS WebSocket if available, typically port `4455`, password from `~/.config/obs-studio/global.ini`):
-
-1. **Reads the phone stream** (`/stream.info`) and waits for real YUV frames (not just the HTTP server up).
-2. **Assigns / reuses** a `/dev/videoN` node: the kernel picks the index of the free minor (auto-assignment — `video_nr`/`card_label` are NOT pinned). Updates the state in `/tmp/androidcamera-v4l2/devices.tsv`.
-3. **If the node doesn't exist** (or needs to be recreated): temporarily detaches OBS V4L2 sources from those devices, then runs `modprobe v4l2loopback` (may ask for root password). If the node with that name already exists, this step is skipped.
-4. **Releases the device for format change** (OBS WebSocket, without deleting the source):
-   - disable scene items using that `/dev/videoN`;
-   - temporarily clear `device_id` on linked V4L2 sources (so OBS closes the file descriptor and `v4l2loopback` can change width/height/FPS).
-5. **Sets the format** on the loopback and starts the `curl | ffmpeg` bridge → `/dev/videoN` with the app's resolution and FPS.
-6. **Verifies** that the loopback actually reports the expected `WxH`.
-7. **Updates OBS** (preferred: without removing the source):
-   - restore `device_id` + resolution + FPS + pixel format on the existing source;
-   - re-enable scene items.
-8. **Fallback** (only if in-place update is not enough, e.g. OBS still shows the old size): removes that source from all scenes that contained it and **recreates it in the same scenes** with the new data (and, if possible, the same transforms).
-9. Checks that `/dev/videoN` produces frames (or that the bridge is active and the device is already in use by OBS).
-
-**What the button does NOT do:** it does not change the active OBS scene, does not create new scenes, does not invent V4L2 sources if none exists connected to that device (in that case you must add one manually in OBS; subsequent clicks will update the data). It does not reload the module just because you disabled another phone: for that there is **Reload devices**.
-
-For the OBS step the optional `obsws-python` package is needed (`pip install --user obsws-python`). Without WebSocket / with OBS closed, the V4L2 bridge still starts; in OBS you'll need to manually update or add the source.
+The slots are created by `run.sh` at startup: the button never runs `modprobe` and never asks for a password.
 
 ## Language
 

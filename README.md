@@ -7,7 +7,7 @@ AndroidCamera/                 ← this folder (parent repo)
 ├── AndroidCamera/             # Android app
 ├── AndroidCameraLinuxGui/     # Python GUI to enable phones for OBS
 ├── AndroidCameraUsbDriver/    # userspace USB Device driver (ACUS → V4L2)
-├── .env                       # ACUS_MAX_RETRIES
+├── .env                       # ACUS_MAX_RETRIES, V4L2_SLOTS, SUBNET_SCAN_MAX_CONCURRENT
 ├── run-linux-gui.sh
 └── README.md                  # this file
 ```
@@ -16,9 +16,9 @@ AndroidCamera/                 ← this folder (parent repo)
 
 | Mode | Transport | Notes |
 | --- | --- | --- |
-| **USB Tethering** | YUV HTTP over RNDIS IP | Requires active USB tethering |
+| **USB Tethering** | HTTP (YUV or JPEG) over RNDIS IP | Requires active USB tethering |
 | **USB Device** | Binary ACUS protocol via `adb forward` | USB debug only; the `acus_driver` writes to `/dev/videoN` |
-| **IP (LAN)** | YUV HTTP over Wi‑Fi | Same network as the PC |
+| **IP (LAN)** | HTTP (YUV or JPEG) over Wi‑Fi | Same network as the PC |
 
 - App: see [AndroidCamera/README.md](AndroidCamera/README.md)
 - GUI: `./run-linux-gui.sh` (or see [AndroidCameraLinuxGui/README.md](AndroidCameraLinuxGui/README.md))
@@ -31,10 +31,13 @@ The following system components are needed (Debian/Ubuntu and derivatives):
 | --- | --- |
 | `v4l2loopback-dkms` | Kernel module that creates virtual webcam nodes `/dev/videoN` |
 | `v4l2loopback-utils` | Optional utilities (`v4l2loopback-ctl`, etc.) |
-| `ffmpeg` | Bridge from the phone's YUV stream to the V4L2 device |
+| `v4l-utils` | `v4l2-ctl`: the GUI uses it to recognise and configure every `/dev/videoN` (**required**) |
+| `ffmpeg` | Bridge from the phone's HTTP stream (YUV/JPEG) to the V4L2 device |
 | `curl` | Downloads the HTTP stream from the phone and pipes it to `ffmpeg` |
-| `adb` / platform-tools | Discovers phones in USB debug mode (the GUI also looks for `~/Android/Sdk/platform-tools/adb`) |
-| `python3` + `python3-tk` | GUI in `AndroidCameraLinuxGui` |
+| `adb` / platform-tools | Discovers phones in USB debug mode (the GUI uses its own `adb` in `AndroidCameraLinuxGui/android_camera_gui/bin/`, downloaded from the official platform-tools when missing) |
+| `python3` + `python3-tk` + `python3-venv` | GUI in `AndroidCameraLinuxGui` (`run.sh` creates a venv) |
+| `build-essential` | `gcc`/`make` to build `acus_driver` |
+| `psmisc` | `fuser`: who holds a `/dev/videoN` open |
 | kernel headers for DKMS | Compile `v4l2loopback` (usually `linux-headers-$(uname -r)`) |
 
 ### Installation script
@@ -50,18 +53,18 @@ Alternatively, manually:
 ```bash
 sudo apt update
 sudo apt install -y \
-  v4l2loopback-dkms v4l2loopback-utils \
+  v4l2loopback-dkms v4l2loopback-utils v4l-utils \
   ffmpeg curl \
-  python3 python3-tk \
-  adb \
+  python3 python3-tk python3-venv \
+  adb build-essential psmisc \
   linux-headers-$(uname -r)
 ```
 
-If you already have the Android SDK, the GUI also uses `~/Android/Sdk/platform-tools/adb` (see `AndroidCameraLinuxGui/run.sh`).
+The GUI always uses the same `adb` (the one in `AndroidCameraLinuxGui/android_camera_gui/bin/`) and passes it to `acus_driver` too: two adb clients of different versions would keep restarting each other's adb server.
 
 OBS Studio is optional but the typical target (`obs-studio` + source **Video Capture Device (V4L2)**).
 
-The Python GUI has no mandatory pip dependencies (only standard library + `tkinter`). To automatically update resolution/FPS on existing OBS V4L2 sources: `pip install --user obsws-python` (OBS with WebSocket enabled).
+The Python GUI requires **Pillow** (in-app preview): `run.sh` installs it automatically in a venv (`AndroidCameraLinuxGui/.venv`). There is no OBS WebSocket integration anymore.
 
 ## Kernel module `v4l2loopback`
 
@@ -73,7 +76,7 @@ At **computer reboot** the module is unloaded along with the rest of the kernel:
 
 `run-linux-gui.sh` (which calls `AndroidCameraLinuxGui/run.sh`) loads `v4l2loopback` with at least `V4L2_SLOTS` slots (read from the `.env` file) **before** starting the Python GUI:
 
-- if the module already has ≥ N of **our** slots (driver `v4l2loopback` in `/sys/class/video4linux`; real webcams don't count) → does nothing (immediate startup, no password);
+- if the module already has ≥ N of **our** slots (v4l2loopback nodes in `/sys/class/video4linux`, recognised by their `max_openers` attribute; real webcams don't count) → does nothing (immediate startup, no password);
 - if not loaded → `modprobe v4l2loopback devices=N`;
 - if it has fewer than N → unload and reload with N slots;
 - if unloading fails (OBS/VLC holds a `/dev/videoN` open) → **blocks** the GUI with a clear error.
@@ -89,7 +92,9 @@ Important parameters:
 - `devices` – how many virtual nodes to create (=`V4L2_SLOTS`); the `/dev/videoN` indices are chosen by the kernel among free minors
 - `exclusive_caps=0`, `max_buffers=8` – settings tested with the ACUS driver and the GUI
 
-**Why we don't pin `video_nr`/`card_label`.** On the dkms in use the `video_nr` array has **fixed size (8 entries)**: passing a list of N>8 elements fails `modprobe` with `EINVAL` (verified with `V4L2_SLOTS=10`). With auto-assignment the module accepts N>8. The downside is we don't control which `/dev/videoN` get assigned (may include `/dev/video0`): this is not a problem, because the GUI reallocates `/dev/videoN` per-phone by reading `/sys/class/video4linux` and doing `mknod`, and reapplies `card_label` at runtime via `v4l2-ctl`. For this reason `V4L2_SLOTS` should be kept ≤ 8 if the module exposes only 8 entries in `parameters/video_nr` (higher values will fail).
+**Why we don't pin `video_nr`/`card_label`.** On the dkms in use the `video_nr` array has **fixed size (8 entries)**: passing a list of N>8 elements fails `modprobe` with `EINVAL`. With auto-assignment we don't control which `/dev/videoN` get assigned (may include `/dev/video0`): this is not a problem, because the GUI picks the slots by reading `/sys/class/video4linux`.
+
+**8-slot limit of v4l2loopback 0.12.x (Debian 12).** The module creates at most `MAX_DEVICES` = 8 devices per load: `devices=10` is accepted but silently reduced to 8 (`dmesg`: *"number of devices is limited to: 8"*). `run.sh` reads the limit from the module (length of `parameters/video_nr`) and reduces `V4L2_SLOTS` accordingly, with a warning. More than 8 slots require a v4l2loopback build with a larger `MAX_DEVICES`.
 
 To get the required root privileges for `modprobe`, `run.sh` requests the sudo ticket in advance (`sudo -v`): if no valid ticket exists, it asks for the password **once** at the beginning, then reuses the ticket for subsequent `modprobe` calls. Alternatively, you can launch `sudo ./run-linux-gui.sh`.
 
@@ -100,18 +105,18 @@ To get the required root privileges for `modprobe`, `run.sh` requests the sudo t
    This is required for cable use (as an alternative to Wi‑Fi / IP LAN mode).
 2. In the Android app start the webcam service in **USB Tethering** mode.
 3. On the PC: `./run-linux-gui.sh` (loads the V4L2 slots, then opens the GUI).  
-   In the GUI click **Enable for OBS** to host the phone as a `/dev/videoN`.  
+   In the GUI click **Enable webcam** to host the phone as a `/dev/videoN`.  
    Full button sequence:  
-   [AndroidCameraLinuxGui/README.md — What the "Enable for OBS" button does](AndroidCameraLinuxGui/README.md#what-the-enable-for-obs-button-does).
+   [AndroidCameraLinuxGui/README.md — What the "Enable webcam" button does](AndroidCameraLinuxGui/README.md#what-the-enable-webcam-button-does).
 
-**Disable** stops only the bridge and updates the state: it does not unload/reload the module. To reconstruct nodes (e.g. after disabling some phones) use **Reload devices** in the GUI — see [AndroidCameraLinuxGui/README.md — Main buttons](AndroidCameraLinuxGui/README.md#main-buttons).
+**Disable** stops only the bridge and updates the state: it does not unload/reload the module — see [AndroidCameraLinuxGui/README.md — Main buttons](AndroidCameraLinuxGui/README.md#main-buttons).
 
 Verify the module is loaded:
 
 ```bash
 lsmod | grep v4l2loopback
-v4l2-ctl --list-devices   # if v4l2-utils is installed
-cat /sys/module/v4l2loopback/parameters/devices   # effective slots
+v4l2-ctl --list-devices   # package v4l-utils
+ls /sys/class/video4linux/*/max_openers   # one line per v4l2loopback slot
 ```
 
 Unload the module (only if no program is using it, e.g. OBS closed):
@@ -122,7 +127,7 @@ sudo modprobe -r v4l2loopback
 
 ### Changing the number of slots
 
-Edit `V4L2_SLOTS` in the `.env` file (integer >= 1, default 10, recommended >= 10), then:
+Edit `V4L2_SLOTS` in the `.env` file (integer >= 1, default 10; with v4l2loopback 0.12.x the effective maximum is 8, see above), then:
 
 1. **close OBS/VLC** and any other programs using a webcam (otherwise `run.sh` cannot unload `v4l2loopback` to recreate the slots);
 2. re-launch `./run-linux-gui.sh`.
@@ -136,38 +141,40 @@ No systemd service or computer reboot is needed: the slots are recreated at ever
 
 ## Runtime state on PC: `/tmp/androidcamera-v4l2/`
 
-When you enable a phone (GUI **Enable for OBS**), this temporary folder is used on the computer — **not** `/etc/`.
+When you enable a phone (GUI **Enable webcam**), this temporary folder is used on the computer — **not** `/etc/`.
 
 | Path | Role |
 | --- | --- |
 | `/tmp/androidcamera-v4l2/` | V4L2 bridge state folder |
 | `/tmp/androidcamera-v4l2/devices.tsv` | List of enabled phones (name → `/dev/videoN`, stream URL, resolution, FPS, …) |
-| `/tmp/androidcamera-v4l2/<name>.pid` | PID of the bridge process (`curl` \| `ffmpeg`) |
+| `/tmp/androidcamera-v4l2/<name>.pid` | PID of the bridge process (`curl` \| `ffmpeg`, or `acus_driver`) |
 | `/tmp/androidcamera-v4l2/<name>.log` | Bridge log |
 
 The virtual webcams appear as kernel nodes:
 
-- `/dev/videoN` (e.g. `/dev/video2`, `/dev/video11`)
-- Name in OBS = phone name set in the app (`card_label` of `v4l2loopback`)
+- `/dev/videoN` (e.g. `/dev/video2`, `/dev/video7`)
+- Name in OBS: with auto-assignment the nodes are called *Dummy video device (0x000N)* and the name cannot be changed at runtime: pick the source by the `/dev/videoN` shown in the GUI's **OBS** column
 
 ### Format of `devices.tsv`
 
 One line per phone, fields separated by tabs:
 
 ```text
-label  video_nr  port  stream_url  in_w  in_h  out_w  out_h  fps  rotation
+label  video_nr  port  stream_url  in_w  in_h  out_w  out_h  fps  rotation  loopback_pixfmt  key  consumer_attached  stream_format  jpeg_quality
 ```
 
 Example:
 
 ```text
-android1	11	8080	http://192.168.95.71:8080/stream.yuv	640	480	640	480	25	0
+AndroidCamera1 1280x720	2	2743	acus://6293befb@127.0.0.1:2743	1280	720	1280	720	60	0	YU12	AndroidCamera1@2743	0	YUV	0
 ```
+
+`key` (= name@port) identifies the phone; `consumer_attached=1` marks a slot still held open by a consumer (e.g. OBS) after the phone was disabled. Rows written by older versions (fewer columns) are read with default values.
 
 ### How `N` in `/dev/videoN` is chosen
 
-1. If a loopback with the same name already exists → reuse that number  
-2. Otherwise, if the name is already in `devices.tsv` → reuse the saved `video_nr`  
-3. Otherwise → first free between **0 and 255** that is not already present in `/sys/class/video4linux` nor in the state (so it doesn't collide with the PC webcam, etc.)
+1. If the same phone (same `key`) is already in `devices.tsv` with the same format (resolution, FPS, format, quality, transport) → reuse its `video_nr`  
+2. Otherwise → the first free **v4l2loopback** slot (lowest index) that is not assigned to another enabled phone and accepts an output format (`v4l2-ctl --get-fmt-video-out`); real webcams are never used  
+3. If the bridge cannot start on that slot, the GUI tries the next free one
 
 The folder is under `/tmp`: it's cleared at PC reboot; in that case just re-enable the phones from the GUI.

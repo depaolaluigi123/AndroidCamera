@@ -20,6 +20,7 @@ class Strings:
     status_phones_one: str
     status_phones_many: str
     status_enabling: str
+    status_enabling_all: str
     status_disabling: str
     status_reloading_devices: str
     status_opening_preview: str

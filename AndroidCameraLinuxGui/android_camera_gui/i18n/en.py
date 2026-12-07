@@ -10,8 +10,6 @@ STRINGS = Strings(
  '"Enable webcam" creates a V4L2 device (/dev/videoN) named after the phone. '
  '"Disable webcam" only stops the bridge (no password). '
  '"Disable all" stops every active bridge. '
- '"Reload devices" rebuilds the v4l2loopback nodes (root password; '
- "close/detach any V4L2 consumers if the module is busy). "
  '"In-app preview" opens a live preview window (no browser required).'
  ),
  status_ready="Ready",
@@ -19,6 +17,7 @@ STRINGS = Strings(
  status_phones_one="{n} phone with active service",
  status_phones_many="{n} phones with active service",
  status_enabling='Enabling "{name}"...',
+ status_enabling_all="Enabling {n} device(s)...",
  status_disabling='Disabling "{name}"...',
  status_reloading_devices="Reloading V4L2 devices...",
  status_opening_preview='Opening live preview for "{name}"...',
@@ -120,8 +119,8 @@ STRINGS = Strings(
  dialog_disable_title="Disable",
  dialog_disable_body=(
  'Disable "{name}"?\n\n'
- "Only the ffmpeg bridge will be stopped. "
- '/dev/video* nodes are not rebuilt (use "Reload devices" if needed).'
+ "Only the bridge (ffmpeg / acus_driver) will be stopped: "
+ "the /dev/videoN node stays available."
  ),
  dialog_reload_title="Reload devices",
  dialog_reload_body=(

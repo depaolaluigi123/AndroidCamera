@@ -13,6 +13,9 @@ from pathlib import Path
 
 
 def env_file_path() -> Path:
+    # The standalone Linux build points this at a writable .env (ANDROIDCAMERA_ENV_FILE).
+    if os.environ.get("ANDROIDCAMERA_ENV_FILE"):
+        return Path(os.environ["ANDROIDCAMERA_ENV_FILE"])
     # android_camera_gui/ -> AndroidCameraLinuxGui/ -> repo root
     return Path(__file__).resolve().parents[2] / ".env"
 

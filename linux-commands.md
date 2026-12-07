@@ -5,8 +5,9 @@
 ### Installing dependencies
 
 `install-deps.sh` installs the system packages needed for AndroidCamera
-(`v4l2loopback-dkms`, `v4l2loopback-utils`, `ffmpeg`, `curl`, `python3`,
-`python3-tk`, `adb`, `linux-headers-$(uname -r)`).
+(`v4l2loopback-dkms`, `v4l2loopback-utils`, `v4l-utils`, `ffmpeg`, `curl`,
+`python3`, `python3-tk`, `python3-venv`, `adb`, `build-essential`, `psmisc`,
+`linux-headers-$(uname -r)`).
 
 **Example:**
 ```bash
@@ -27,10 +28,14 @@ Loading: `modprobe v4l2loopback devices=N exclusive_caps=0 max_buffers=8`
 with `N = V4L2_SLOTS`. The `/dev/videoN` indices are chosen by the kernel
 (auto-assignment): they are not pinned by `run.sh`, because on some dkms
 the `video_nr` array has a fixed size (here 8) and passing a list longer
-than 8 fails `modprobe` with `EINVAL`. For the same reason
-`V4L2_SLOTS` has no forced upper bound here; if you exceed the module's
-limit, `run.sh` blocks with a clear error ("loaded only K slot(s) of N
-requested").
+than 8 fails `modprobe` with `EINVAL`.
+
+**Module limit:** `v4l2loopback` 0.12.x (Debian 12) creates at most
+`MAX_DEVICES` = 8 devices per load and silently reduces `devices=N`
+(`dmesg`: "number of devices is limited to: 8"). The limit equals the length
+of the `/sys/module/v4l2loopback/parameters/video_nr` array: `run.sh` reads it
+and reduces `V4L2_SLOTS` to that value with a warning (instead of reloading
+the module at every launch).
 
 Behavior of `run.sh`:
 
@@ -43,10 +48,11 @@ Behavior of `run.sh`:
   holds a `/dev/videoN` open) → **blocks** execution with an error,
   because without the needed slots the GUI cannot function.
 
-The count of our slots is done by reading
-`/sys/class/video4linux/videoN/device/driver`: it counts only the nodes whose
-driver is `v4l2loopback`, so real webcams (`uvcvideo` & similar) are not
-erroneously included.
+The count of our slots counts the `/sys/class/video4linux/videoN` nodes that
+expose the `max_openers` attribute, which only v4l2loopback devices have.
+v4l2loopback nodes are *virtual* devices and have no `device/driver` symlink;
+real webcams (`uvcvideo` & similar) have no `max_openers`, so they are never
+included.
 
 To get the root privileges needed for `modprobe`, `run.sh` requests the sudo
 ticket in advance (`sudo -v`): if no valid sudo ticket exists, it asks for
@@ -63,11 +69,9 @@ sudo ./run-linux-gui.sh
 ### Changing the number of slots
 
 The number of `v4l2loopback` slots is defined in `.env` with the variable
-`V4L2_SLOTS` (integer >= 1; default: 10; recommended >= 10 to have room for
-multiple phones + resolution changes). Values higher than the installed
-module's limit (on some dkms the `video_nr` array is fixed at 8) can
-fail `modprobe`: keep `V4L2_SLOTS` <= 8 if your module exposes only 8 entries
-in `parameters/video_nr`. After changing the value:
+`V4L2_SLOTS` (integer >= 1; default: 10). Values higher than the installed
+module's limit (8 with v4l2loopback 0.12.x) are reduced to that limit by
+`run.sh`. After changing the value:
 
 1. close OBS/VLC and any other programs using a webcam
    (otherwise `run.sh` won't be able to unload `v4l2loopback`);
@@ -85,15 +89,14 @@ ls -l /dev/video*
 # List v4l2loopback devices
 v4l2-ctl --list-devices
 
-# Count ACTIVE v4l2loopback slots (reliable method, independent of
-# dkms: counts videoN nodes whose driver is v4l2loopback)
+# Count ACTIVE v4l2loopback slots (v4l2loopback nodes are virtual: they are
+# recognised by the max_openers attribute, which real webcams do not have)
 for e in /sys/class/video4linux/video*; do
-  drv=$(readlink -f "$e/device/driver" 2>/dev/null); drv=${drv##*/}
-  [[ "$drv" == "v4l2loopback" ]] && echo "$e -> v4l2loopback"
+  [[ -e "$e/max_openers" ]] && echo "$e -> v4l2loopback"
 done
 
-# On some dkms the devices parameter is also available (not always present)
-cat /sys/module/v4l2loopback/parameters/devices 2>/dev/null
+# Most devices per load (= entries of the video_nr array)
+cat /sys/module/v4l2loopback/parameters/video_nr
 ```
 
 ### Notes

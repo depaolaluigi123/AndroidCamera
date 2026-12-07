@@ -21,6 +21,9 @@ class AdbDevice:
 
 def _get_bin_dir() -> Path:
     """Return the project's bin/ directory for bundled adb."""
+    # The standalone Linux build uses a writable per-user folder (ANDROIDCAMERA_ADB_DIR).
+    if os.environ.get("ANDROIDCAMERA_ADB_DIR"):
+        return Path(os.environ["ANDROIDCAMERA_ADB_DIR"])
     project_root = Path(__file__).resolve().parents[2]
     return project_root / "AndroidCameraLinuxGui" / "android_camera_gui" / "bin"
 
@@ -198,6 +201,29 @@ class AdbClient:
         except subprocess.TimeoutExpired:
             return False
 
+    def forward_auto(self, serial: str, remote_port: int) -> int | None:
+        """Map a host port picked by adb → device localhost:remote_port.
+
+        ``adb forward tcp:0`` prints the allocated host port. Every caller
+        gets a private port, so probes / drivers for different phones on the
+        same device port never re-point a shared host port at the wrong
+        phone. Returns None on failure (e.g. adb without tcp:0 support); the
+        caller must remove the forward with :meth:`forward_remove`.
+        """
+        try:
+            proc = self._run(
+                ["-s", serial, "forward", "tcp:0", f"tcp:{remote_port}"],
+                timeout=6,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+        if proc.returncode != 0:
+            return None
+        for token in (proc.stdout or "").split():
+            if token.isdigit() and 0 < int(token) < 65536:
+                return int(token)
+        return None
+
     def forward_remove(self, serial: str, port: int) -> None:
         try:
             self._run(
@@ -215,11 +241,9 @@ class AdbClient:
             return []
         forwards: list[tuple[int, int]] = []
         for line in proc.stdout.splitlines():
-            if not line.startswith(serial):
-                continue
             # e.g. "84e001b2 tcp:8082 tcp:8081"
             parts = line.strip().split()
-            if len(parts) < 2:
+            if len(parts) < 2 or parts[0] != serial:
                 continue
             try:
                 host_part = parts[1]  # tcp:8082
@@ -232,16 +256,20 @@ class AdbClient:
         return forwards
 
     def list_ipv4(self, serial: str) -> list[str]:
+        return [ip for ip, _iface in self.list_ipv4_with_iface(serial)]
+
+    def list_ipv4_with_iface(self, serial: str) -> list[tuple[str, str]]:
+        """Return [(ip, interface), ...] for the phone's non-loopback IPv4s."""
         out = self.shell(serial, "ip -4 addr show", timeout=6)
-        ips: list[str] = []
+        result: list[tuple[str, str]] = []
         for line in out.splitlines():
-            line = line.strip()
-            if not line.startswith("inet "):
+            parts = line.strip().split()
+            if len(parts) < 2 or parts[0] != "inet":
                 continue
-            # inet 192.168.95.71/24 ...
-            token = line.split()[1]
-            ip = token.split("/", 1)[0]
+            # inet 192.168.95.71/24 brd 192.168.95.255 scope global rndis0
+            ip = parts[1].split("/", 1)[0]
+            iface = parts[-1] if len(parts) > 2 else ""
             if ip and not ip.startswith("127."):
-                ips.append(ip)
-        return ips
+                result.append((ip, iface))
+        return result
     

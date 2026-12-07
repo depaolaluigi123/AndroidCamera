@@ -261,11 +261,11 @@ def _info_from_acus_probe(data: dict) -> StreamInfo | None:
     )
 
 
-def _endpoint_label_for_host(host: str) -> str:
+def _endpoint_label_for_host(host: str, tethering: bool = False) -> str:
     """Return a human-readable connection label for an HTTP endpoint IP."""
     if host in ("127.0.0.1", "localhost"):
         return "adb forward (127.0.0.1)"
-    if _is_tethering_ip(host):
+    if tethering:
         return f"USB Tethering ({host})"
     return f"Wi-Fi ({host})"
 
@@ -275,6 +275,7 @@ def _probe_host(
     model: str,
     host: str,
     ports: tuple[int, ...],
+    tethering: bool = False,
 ) -> PhoneDevice | None:
     for port in ports:
         info = fetch_stream_info(host, port)
@@ -287,7 +288,7 @@ def _probe_host(
             port=port,
             info=info,
             transport="http",
-            endpoint_label=_endpoint_label_for_host(host),
+            endpoint_label=_endpoint_label_for_host(host, tethering),
         )
     return None
 
@@ -366,23 +367,28 @@ def _preferred_ports(hint_port: int | None, ports: tuple[int, ...]) -> tuple[int
     return tuple(ordered)
 
 
-# _TETHERING_PREFIXES = (
-#     "192.168.42.", "192.168.43.", "192.168.44.",
-#     "192.168.37.", "192.168.76.", "192.168.95.",
-# )
+# Phone-side interfaces used by USB tethering (RNDIS / CDC-NCM). The subnet
+# cannot tell tethering from Wi-Fi: Android picks random tethering subnets
+# and home Wi-Fi networks use every private range.
+_TETHER_IFACE_PREFIXES = ("rndis", "usb", "ncm")
 
 
-def _is_tethering_ip(host: str) -> bool:
-    """Return True when *host* looks like an Android USB‑tethering subnet IP."""
-    #return host.startswith(_TETHERING_PREFIXES)
-    return not host.startswith("192.168.1.")
-
-
-def _sort_http_hosts(hosts: list[str]) -> list[str]:
-    return sorted(
-        hosts,
-        key=lambda ip: (0 if _is_tethering_ip(ip) else 1, ip),
-    )
+def _phone_hosts(
+    client: AdbClient, serial: str, hint_host: str | None
+) -> tuple[list[str], set[str]]:
+    """Candidate HTTP hosts of a phone (USB tethering first) and the subset
+    reached through USB tethering, classified by phone interface name."""
+    hosts: list[str] = []
+    tether_hosts: set[str] = set()
+    if hint_host and hint_host not in ("127.0.0.1", "localhost"):
+        hosts.append(hint_host)
+    for ip, iface in client.list_ipv4_with_iface(serial):
+        if iface.startswith(_TETHER_IFACE_PREFIXES):
+            tether_hosts.add(ip)
+        if ip not in hosts:
+            hosts.append(ip)
+    hosts.sort(key=lambda ip: (0 if ip in tether_hosts else 1, ip))
+    return hosts, tether_hosts
 
 
 def _probe_http_via_adb_forward(
@@ -470,18 +476,12 @@ def _probe_http_multi_on_device(
     seen: set[tuple[str, int]] = set()
 
     for attempt in range(max(1, attempts)):
-        hosts: list[str] = []
-        if hint_host and hint_host not in ("127.0.0.1", "localhost"):
-            hosts.append(hint_host)
-        for ip in client.list_ipv4(serial):
-            if ip not in hosts:
-                hosts.append(ip)
-        hosts = _sort_http_hosts(hosts)
+        hosts, tether_hosts = _phone_hosts(client, serial, hint_host)
         if not hosts and attempt < attempts - 1:
             time.sleep(0.2)
             continue
         for host in hosts:
-            phone = _probe_host(serial, model, host, ports)
+            phone = _probe_host(serial, model, host, ports, host in tether_hosts)
             if phone is not None and (phone.host, phone.port) not in seen:
                 seen.add((phone.host, phone.port))
                 found.append(phone)
@@ -522,18 +522,12 @@ def _probe_http_on_device(
         time.sleep(0.5)
 
     for attempt in range(max(1, attempts)):
-        hosts: list[str] = []
-        if hint_host and hint_host not in ("127.0.0.1", "localhost"):
-            hosts.append(hint_host)
-        for ip in client.list_ipv4(serial):
-            if ip not in hosts:
-                hosts.append(ip)
-        hosts = _sort_http_hosts(hosts)
+        hosts, tether_hosts = _phone_hosts(client, serial, hint_host)
         if not hosts and attempt < attempts - 1:
             time.sleep(0.2)
             continue
         for host in hosts:
-            phone = _probe_host(serial, model, host, ports)
+            phone = _probe_host(serial, model, host, ports, host in tether_hosts)
             if phone is not None:
                 return phone
         if attempt < attempts - 1:
@@ -650,10 +644,6 @@ def _pick_active_phones_multi(
     log(s.log_probe_acus)
     acus = _probe_usb_device(serial, model, ports, log, strings=s, timeout=1.0)
     if acus is not None:
-        log(s.log_acus_detected.format(
-            port=acus.port, name=acus.display_name,
-            width=acus.info.output_width, height=acus.info.output_height, fps=acus.info.fps
-        ))
         return [acus]
 
     # ACUS not active, try HTTP endpoints (USB Tethering, Wi-Fi, adb forward)

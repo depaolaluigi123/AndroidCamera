@@ -3,6 +3,15 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// CI (.github/workflows/build.yml): versionName from the tag with
+// -PappVersionName=X. Without it the build behaves as before.
+//
+// No ABI splits: the build always produces a single universal APK containing
+// the native libraries for all four ABIs (armeabi-v7a, arm64-v8a, x86,
+// x86_64). Android installs the APK on any device and loads the lib/<abi>/
+// matching the device ABI.
+val ciVersionName: String? = findProperty("appVersionName")?.toString()?.takeIf { it.isNotBlank() }
+
 android {
     namespace = "com.androidcamera.webcam"
     compileSdk = 34
@@ -12,7 +21,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        versionName = "1.0.0"
+        versionName = ciVersionName ?: "1.0.0"
     }
 
     buildTypes {

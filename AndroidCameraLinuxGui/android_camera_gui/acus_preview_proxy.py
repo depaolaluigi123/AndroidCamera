@@ -22,6 +22,7 @@ import os
 import select
 import socket
 import struct
+import sys
 import threading
 import time
 import urllib.error
@@ -45,6 +46,19 @@ ENV_MAX_RETRIES = "ACUS_MAX_RETRIES"
 
 _lock = threading.Lock()
 _proxies: dict[tuple[str, int], "AcusPreviewProxy"] = {}
+
+
+class _PreviewHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that stays quiet when a client disconnects.
+
+    Closing the preview (or a browser tab) resets the streaming connection:
+    that is routine, not an error worth a traceback on the terminal.
+    """
+
+    def handle_error(self, request, client_address) -> None:
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def acus_max_retries() -> int:
@@ -160,14 +174,17 @@ class _AcusHub(threading.Thread):
         self.serial = serial
         self.phone_port = phone_port
         self.log = log
-        self._stop = threading.Event()
+        # NOT named ``_stop``: that would shadow threading.Thread._stop(),
+        # which is_alive()/join() call once the thread has finished
+        # ("TypeError: 'Event' object is not callable").
+        self._stop_event = threading.Event()
         self._cond = threading.Condition()
         self._state: _HubState | None = None
         self._error: str | None = None
         self._sock: socket.socket | None = None
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
         sock = self._sock
         if sock is not None:
             try:
@@ -183,9 +200,9 @@ class _AcusHub(threading.Thread):
                     if not need_frame or self._state.frame is not None:
                         return dict(self._state.info)
                 # Hub thread ended without a live session → fail.
-                if not self.is_alive() and not self._stop.is_set():
+                if not self.is_alive() and not self._stop_event.is_set():
                     break
-                if self._stop.is_set() and self._state is None:
+                if self._stop_event.is_set() and self._state is None:
                     break
                 remaining = deadline - time.time()
                 if remaining <= 0:
@@ -215,7 +232,7 @@ class _AcusHub(threading.Thread):
                             self._state.generation,
                         )
                 remaining = deadline - time.time()
-                if remaining <= 0 or self._stop.is_set():
+                if remaining <= 0 or self._stop_event.is_set():
                     return None
                 self._cond.wait(timeout=remaining)
 
@@ -224,18 +241,22 @@ class _AcusHub(threading.Thread):
         max_retries = acus_max_retries()
         failures = 0
         try:
-            while not self._stop.is_set():
+            while not self._stop_event.is_set():
                 sock: socket.socket | None = None
+                # Private adb-allocated host port for this session: re-pointing
+                # the shared host port would hijack it from another phone that
+                # streams on the same device port.
+                host_port: int | None = None
+                own_forward = False
                 try:
-                    # Clear any stale forward (e.g. leftover after reboot).
-                    try:
-                        client.forward_remove(self.serial, self.phone_port)
-                    except Exception:
-                        pass
-                    if not client.forward(self.serial, self.phone_port):
-                        raise RuntimeError("adb forward failed")
+                    host_port = client.forward_auto(self.serial, self.phone_port)
+                    own_forward = host_port is not None
+                    if host_port is None:
+                        if not client.forward(self.serial, self.phone_port):
+                            raise RuntimeError("adb forward failed")
+                        host_port = self.phone_port
                     sock = socket.create_connection(
-                        ("127.0.0.1", self.phone_port), timeout=3.0
+                        ("127.0.0.1", host_port), timeout=3.0
                     )
                     sock.settimeout(5.0)
                     self._sock = sock
@@ -252,7 +273,7 @@ class _AcusHub(threading.Thread):
                     )
                     expected = int(info["width"]) * int(info["height"]) * 3 // 2
                     is_jpeg = info.get("pixelFormat") == "jpeg" or info.get("format") == "JPEG"
-                    while not self._stop.is_set():
+                    while not self._stop_event.is_set():
                         seq, payload = _read_frame(sock)
                         # JPEG frames have variable size matching compressed output;
                         # only enforce fixed size when streaming raw I420.
@@ -275,7 +296,7 @@ class _AcusHub(threading.Thread):
                         # Drop stale handshake so callers cannot reuse old WxH@fps.
                         self._state = None
                         self._cond.notify_all()
-                    if self._stop.is_set():
+                    if self._stop_event.is_set():
                         break
                     failures += 1
                     if failures > max_retries:
@@ -299,6 +320,11 @@ class _AcusHub(threading.Thread):
                         try:
                             sock.close()
                         except OSError:
+                            pass
+                    if own_forward and host_port is not None:
+                        try:
+                            client.forward_remove(self.serial, host_port)
+                        except Exception:  # noqa: BLE001
                             pass
         finally:
             with self._cond:
@@ -379,14 +405,17 @@ class AcusPreviewProxy:
 
     def start(self) -> None:
         self.hub.start()
-        # The phone ACUS port can only serve ONE client at a time.
-        # When the C driver (acus_driver) is already holding the
-        # connection for the same phone, our socket.connect() may be
-        # accepted by adb but never receive a handshake from the phone.
-        # We use a short wait so the user gets a fast failure; the GUI
-        # falls back to reading frames from the existing /dev/videoN
-        # node (see InAppPreviewWindow._prepare_proxy).
-        self.hub.wait_info(timeout=1.5, need_frame=True)
+        # Short wait so the user gets a fast failure when the phone does not
+        # answer; the GUI then falls back to reading frames from the existing
+        # /dev/videoN node (see InAppPreviewWindow._prepare_proxy).
+        try:
+            self.hub.wait_info(timeout=1.5, need_frame=True)
+        except RuntimeError:
+            # Never leave the hub running behind a failed start: the phone
+            # sends every frame to every connected client, so a forgotten
+            # hub keeps a second full-rate stream on the USB cable.
+            self.hub.stop()
+            raise
 
         hub = self.hub
         log = self.log
@@ -468,7 +497,7 @@ class AcusPreviewProxy:
                 self.end_headers()
                 gen = -1
                 try:
-                    while not hub._stop.is_set():
+                    while not hub._stop_event.is_set() and hub.is_alive():
                         got = hub.wait_frame(gen, timeout=2.0)
                         if got is None:
                             continue
@@ -506,7 +535,7 @@ class AcusPreviewProxy:
                 self.end_headers()
                 gen = -1
                 try:
-                    while not hub._stop.is_set():
+                    while not hub._stop_event.is_set() and hub.is_alive():
                         got = hub.wait_frame(gen, timeout=2.0)
                         if got is None:
                             continue
@@ -570,7 +599,7 @@ class AcusPreviewProxy:
                 try:
                     last_meta_key = send_meta(info)
                     gen = -1
-                    while not hub._stop.is_set():
+                    while not hub._stop_event.is_set() and hub.is_alive():
                         # Drain client control frames in a non-blocking pass so
                         # pings/pongs and close frames are processed promptly
                         # even when no new ACUS frame has arrived. The previous
@@ -607,7 +636,7 @@ class AcusPreviewProxy:
                     return
 
         # Bind ephemeral port on localhost
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = _PreviewHTTPServer(("127.0.0.1", 0), Handler)
         self.proxy_port = int(self.httpd.server_address[1])
         self._thread = threading.Thread(
             target=self.httpd.serve_forever,
@@ -639,6 +668,15 @@ class AcusPreviewProxy:
             self.httpd.shutdown()
             self.httpd.server_close()
             self.httpd = None
+        # Remove the state file written by start(), unless a newer proxy for
+        # the same phone already replaced it.
+        state_file = STATE_DIR / f"acus-proxy-{self.serial}-{self.phone_port}.json"
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            if data.get("proxyPort") == self.proxy_port:
+                state_file.unlink()
+        except (OSError, ValueError):
+            pass
 
 
 class HttpPreviewProxy:
@@ -699,6 +737,20 @@ class HttpPreviewProxy:
                     resp = urllib.request.urlopen(
                         phone_url, timeout=10.0
                     )
+                except Exception as exc:  # noqa: BLE001
+                    log(
+                        f"HTTP proxy error forwarding {path}: {exc}"
+                    )
+                    try:
+                        self.send_error(502, str(exc))
+                    except Exception:
+                        pass
+                    return
+                # The body has no Content-Length: close the connection at
+                # the end so the client sees EOF instead of waiting for a
+                # keep-alive response that never comes.
+                self.close_connection = True
+                try:
                     content_type = resp.headers.get(
                         "Content-Type", "application/octet-stream"
                     )
@@ -710,9 +762,13 @@ class HttpPreviewProxy:
                     self.send_header(
                         "Cache-Control", "no-cache, no-store"
                     )
-                    self.send_header(
-                        "Connection", "keep-alive"
-                    )
+                    self.send_header("Connection", "close")
+                    # Frame metadata (X-Width / X-Height / X-Rotation …):
+                    # the raw /stream.video payload cannot be decoded
+                    # without the real frame size.
+                    for name, value in resp.headers.items():
+                        if name.lower().startswith("x-"):
+                            self.send_header(name, value)
                     self.end_headers()
                     # Stream chunks directly to the client so
                     # MJPEG/YUV continuous streams work without
@@ -723,16 +779,16 @@ class HttpPreviewProxy:
                             break
                         self.wfile.write(chunk)
                     self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # the client (preview window) closed the stream
                 except Exception as exc:  # noqa: BLE001
                     log(
                         f"HTTP proxy error forwarding {path}: {exc}"
                     )
-                    try:
-                        self.send_error(502, str(exc))
-                    except Exception:
-                        pass
+                finally:
+                    resp.close()
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = _PreviewHTTPServer(("127.0.0.1", 0), Handler)
         self.proxy_port = int(self.httpd.server_address[1])
         self._thread = threading.Thread(
             target=self.httpd.serve_forever,
@@ -814,3 +870,19 @@ def ensure_proxy(
         proxy.start()
         _proxies[key] = proxy
         return proxy
+
+
+def release_proxy(proxy: AcusPreviewProxy | HttpPreviewProxy) -> None:
+    """Stop *proxy* and forget it (the preview window that used it closed).
+
+    For ACUS this also closes the hub's connection to the phone, which would
+    otherwise keep receiving every frame until the GUI exits.
+    """
+    with _lock:
+        for key, value in list(_proxies.items()):
+            if value is proxy:
+                _proxies.pop(key, None)
+    try:
+        proxy.stop()
+    except Exception:  # noqa: BLE001
+        pass

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shlex
 import signal
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -13,6 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import acus_driver
+from .adb_tools import ensure_adb_available
 from .discovery import resolve_active_protocol
 from .env_utils import load_root_env
 from .i18n import Strings
@@ -39,6 +42,124 @@ LogFn = Callable[[str], None]
 # The value is read from the repo-root .env as V4L2_SLOTS (integer >= 1).
 DEFAULT_V4L2_SLOTS = 10
 ENV_V4L2_SLOTS = "V4L2_SLOTS"
+
+# Executables our bridges run: the writers that feed /dev/videoN.
+_BRIDGE_WRITER_EXES = ("ffmpeg", "curl", "acus_driver")
+
+# Serialises read-modify-write cycles of STATE_FILE between the GUI jobs
+# (enable / disable) and the watchdog thread. Plain reads take no lock.
+_STATE_LOCK = threading.RLock()
+
+
+def _with_state_lock(method):
+    """Run a state-mutating BridgeManager method under _STATE_LOCK."""
+
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        with _STATE_LOCK:
+            return method(*args, **kwargs)
+
+    return wrapper
+
+
+def _pid_alive(pid: int) -> bool:
+    """True if *pid* is a running process (zombies count as dead).
+
+    The bridges are started with Popen and nobody waits for them: a bridge
+    that exits stays a zombie, and ``os.kill(pid, 0)`` succeeds on zombies.
+    Reap it when it is our child, then check the state in /proc.
+    """
+    if pid <= 0:
+        return False
+    try:
+        done, _status = os.waitpid(pid, os.WNOHANG)
+        if done == pid:
+            return False  # our child had exited: now reaped
+    except ChildProcessError:
+        pass  # not our child (e.g. started by a previous GUI session)
+    except OSError:
+        pass
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    fields = stat.rsplit(")", 1)[-1].split()
+    return bool(fields) and fields[0] not in ("Z", "X")
+
+
+def _proc_exe_argv(proc_dir: Path) -> tuple[str, list[str]] | None:
+    """(executable name, argv) of a /proc/<pid> entry, None if unreadable."""
+    try:
+        exe = Path(os.readlink(proc_dir / "exe")).name
+        raw = (proc_dir / "cmdline").read_bytes()
+    except OSError:
+        return None
+    return exe, [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+
+
+def _bridge_processes(device_path: str, stream_url: str = "") -> list[tuple[int, str, list[str]]]:
+    """Our bridge processes (ffmpeg / curl / acus_driver) bound to a node.
+
+    Matches whole argv entries — a substring test would make /dev/video1
+    match /dev/video10…19 and stop another phone's bridge.
+    """
+    found: list[tuple[int, str, list[str]]] = []
+    for proc_dir in Path("/proc").iterdir():
+        if not proc_dir.name.isdigit():
+            continue
+        info = _proc_exe_argv(proc_dir)
+        if info is None:
+            continue
+        exe, argv = info
+        if exe not in _BRIDGE_WRITER_EXES:
+            continue
+        if device_path in argv or (stream_url and stream_url in argv):
+            found.append((int(proc_dir.name), exe, argv))
+    return found
+
+
+def _is_device_writer(exe: str, argv: list[str], device_path: str) -> bool:
+    """True if this bridge process WRITES *device_path* (not just reads it,
+    like the in-app preview or verify_capture ffmpeg do)."""
+    if exe == "acus_driver":
+        return any(
+            a == "--device" and i + 1 < len(argv) and argv[i + 1] == device_path
+            for i, a in enumerate(argv)
+        )
+    # Our ffmpeg bridge has the loopback node as its last argument (output).
+    return exe == "ffmpeg" and bool(argv) and argv[-1] == device_path
+
+
+def _is_v4l2loopback_node(entry: Path) -> bool:
+    """True if /sys/class/video4linux/videoN is a v4l2loopback device.
+
+    v4l2loopback devices are *virtual* devices: they have NO
+    ``device/driver`` symlink, so that symlink cannot identify them. They do
+    expose loopback-only sysfs attributes (``max_openers``, ``buffers``,
+    ``format``) that real webcams never have.
+    """
+    if (entry / "max_openers").exists():
+        return True
+    try:
+        return (entry / "device" / "driver").resolve().name == "v4l2loopback"
+    except OSError:
+        return False
+
+
+def module_max_devices() -> int:
+    """Most devices one v4l2loopback load can create (0 = unknown).
+
+    v4l2loopback 0.12.x clamps ``devices=`` to its compile-time
+    ``MAX_DEVICES`` (8): the per-device parameter arrays (``video_nr``)
+    have exactly that many entries.
+    """
+    try:
+        raw = Path("/sys/module/v4l2loopback/parameters/video_nr").read_text(
+            encoding="utf-8"
+        ).strip()
+    except OSError:
+        return 0
+    return len([part for part in raw.split(",") if part.strip()])
 
 
 def v4l2_slots() -> int:
@@ -71,6 +192,11 @@ def v4l2_slots() -> int:
         return DEFAULT_V4L2_SLOTS
     if value < 1:
         return DEFAULT_V4L2_SLOTS
+    # run.sh applies the same clamp (and exports the result): a module that
+    # cannot create more than N devices must not make every check fail.
+    limit = module_max_devices()
+    if 0 < limit < value:
+        return limit
     return value
 
 
@@ -170,7 +296,8 @@ class BridgeManager:
                 # Column 10 is the loopback pixelformat chosen by
                 # prepare_loopback_format (None / empty for legacy rows).
                 # Columns 11 and 12 are key + consumer_attached added in
-                # the multi-phone reload-fix; legacy rows have fewer
+                # the multi-phone reload-fix; columns 13 and 14 are the
+                # stream format + JPEG quality. Legacy rows have fewer
                 # columns and we back-fill sensible defaults.
                 loopback_pf = parts[10] if len(parts) > 10 else ""
                 key = parts[11] if len(parts) > 11 else ""
@@ -179,6 +306,16 @@ class BridgeManager:
                     if len(parts) > 12
                     else False
                 )
+                stream_format = parts[13].upper() if len(parts) > 13 else ""
+                if stream_format not in ("YUV", "JPEG"):
+                    # Legacy row: an HTTP MJPEG URL is the only hint left.
+                    stream_format = (
+                        "JPEG" if parts[3].endswith("/stream.mjpeg") else "YUV"
+                    )
+                if len(parts) > 14:
+                    jpeg_quality = int(parts[14])
+                else:
+                    jpeg_quality = 0 if stream_format == "YUV" else 75
                 row = StateRow(
                     label=parts[0],
                     video_nr=int(parts[1]),
@@ -193,6 +330,8 @@ class BridgeManager:
                     loopback_pixelformat=loopback_pf or None,
                     key=key or parts[0],
                     consumer_attached=consumer_attached,
+                    stream_format=stream_format,
+                    jpeg_quality=jpeg_quality,
                 )
             except ValueError:
                 continue
@@ -243,11 +382,19 @@ class BridgeManager:
                     r.loopback_pixelformat or "",
                     r.key or r.label,
                     "1" if r.consumer_attached else "0",
+                    # Needed by enable_phone's same-format check: without
+                    # them a reloaded row always looked "changed".
+                    (r.stream_format or "YUV").upper(),
+                    str(r.jpeg_quality),
                 ]
             )
             for r in sorted(rows.values(), key=lambda x: x.video_nr)
         ]
-        STATE_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        # Atomic replace: the watchdog thread and the GUI read the file
+        # concurrently and must never see it half-written.
+        tmp = STATE_FILE.with_name(f".{STATE_FILE.name}.{os.getpid()}.tmp")
+        tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
 
     # ── privileged helpers ──────────────────────────────────────
 
@@ -483,24 +630,31 @@ class BridgeManager:
                 str(port),
                 "--device",
                 row.device_path,
+                # Same adb binary as the GUI: two adb clients with different
+                # protocol versions keep killing each other's server.
+                "--adb",
+                ensure_adb_available(log=self.log),
             ]
 
         vf = self._vf(row.in_w, row.in_h, row.out_w, row.out_h, row.rotation)
         if row.stream_format.upper() == "JPEG":
             # JPEG / MJPEG demuxer: the Android HTTP server exposes a stream of
             # concatenated JPEGs which ffmpeg demuxes via the "mjpeg" demuxer.
-            input_opts = f"-f mjpeg -re -framerate {row.fps} -i -"
+            # No -re: on a live source it would pace reading by the synthetic
+            # timestamps, and frames queued during a network hiccup would
+            # then never be caught up (permanent extra latency).
+            input_opts = f"-f mjpeg -framerate {row.fps} -i -"
         else:
             input_opts = (
                 f"-f rawvideo -pix_fmt yuv420p -s {row.in_w}x{row.in_h} "
                 f"-framerate {row.fps} -i -"
             )
         cmd = (
-            f"curl -sN '{row.stream_url}' | ffmpeg -hide_banner -loglevel warning "
+            f"curl -sN {shlex.quote(row.stream_url)} | ffmpeg -hide_banner -loglevel warning "
             f"{input_opts} "
-            f"-an -vf '{vf}' "
+            f"-an -vf {shlex.quote(vf)} "
             f"-f v4l2 -pix_fmt yuv420p -s {row.out_w}x{row.out_h} -r {row.fps} "
-            f"'{row.device_path}'"
+            f"{shlex.quote(row.device_path)}"
         )
         return ["bash", "-c", cmd]
 
@@ -508,69 +662,38 @@ class BridgeManager:
         if row.pid_file.is_file():
             try:
                 pid = int(row.pid_file.read_text(encoding="utf-8").strip())
-                os.kill(pid, 0)
-                return True
             except (ValueError, OSError):
-                pass
-        # Fallback: ffmpeg or acus_driver writing to this device.
-        for proc_dir in Path("/proc").iterdir():
-            if not proc_dir.name.isdigit():
-                continue
-            try:
-                exe = Path(os.readlink(proc_dir / "exe")).name
-            except OSError:
-                continue
-            if exe not in ("ffmpeg", "acus_driver"):
-                continue
-            try:
-                cmdline = (
-                    (proc_dir / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-                )
-            except OSError:
-                continue
-            if row.device_path in cmdline:
+                pid = 0
+            if _pid_alive(pid):
                 return True
-        return False
+        # Fallback: an ffmpeg or acus_driver WRITING this device (readers
+        # such as the in-app preview do not keep a bridge alive).
+        return any(
+            _is_device_writer(exe, argv, row.device_path)
+            for _pid, exe, argv in _bridge_processes(row.device_path)
+        )
 
     def stop_bridge(self, row: StateRow) -> None:
+        pid_to_reap = 0
         if row.pid_file.is_file():
             try:
                 pid = int(row.pid_file.read_text(encoding="utf-8").strip())
+                pid_to_reap = pid
                 try:
                     os.killpg(pid, signal.SIGTERM)
-                except ProcessLookupError:
+                except OSError:
                     try:
                         os.kill(pid, signal.SIGTERM)
-                    except ProcessLookupError:
+                    except OSError:
                         pass
             except ValueError:
                 pass
             row.pid_file.unlink(missing_ok=True)
 
         # Kill ffmpeg/curl/acus_driver writers tied to this device/URL.
-        for proc_dir in Path("/proc").iterdir():
-            if not proc_dir.name.isdigit():
-                continue
+        for pid, _exe, _argv in _bridge_processes(row.device_path, row.stream_url):
             try:
-                exe = Path(os.readlink(proc_dir / "exe")).name
-            except OSError:
-                continue
-            if exe not in ("ffmpeg", "curl", "acus_driver"):
-                continue
-            try:
-                cmdline = (
-                    (proc_dir / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-                )
-            except OSError:
-                continue
-            match = row.device_path in cmdline or row.stream_url in cmdline
-            if not match and exe == "acus_driver":
-                # Match by device path argument even if URL form differs.
-                match = row.device_path in cmdline
-            if not match:
-                continue
-            try:
-                os.kill(int(proc_dir.name), signal.SIGTERM)
+                os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
         time.sleep(0.3)
@@ -592,31 +715,16 @@ class BridgeManager:
         # signal when the phone is disabled.) Same writer-matching logic as
         # above; SIGKILL is safe here because we already gave SIGTERM a
         # 0.3 s grace — the standard "TERM then KILL" shutdown.
-        for proc_dir in Path("/proc").iterdir():
-            if not proc_dir.name.isdigit():
-                continue
+        for pid, _exe, _argv in _bridge_processes(row.device_path, row.stream_url):
             try:
-                exe = Path(os.readlink(proc_dir / "exe")).name
-            except OSError:
-                continue
-            if exe not in ("ffmpeg", "curl", "acus_driver"):
-                continue
-            try:
-                cmdline = (
-                    (proc_dir / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-                )
-            except OSError:
-                continue
-            match = row.device_path in cmdline or row.stream_url in cmdline
-            if not match and exe == "acus_driver":
-                match = row.device_path in cmdline
-            if not match:
-                continue
-            try:
-                os.kill(int(proc_dir.name), signal.SIGKILL)
+                os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         time.sleep(0.2)
+        # Reap the bridge we started (now a zombie) so its pid is not
+        # mistaken for a live bridge.
+        if pid_to_reap:
+            _pid_alive(pid_to_reap)
 
         # Release the loopback output format so v4l2loopback drops the
         # last negotiated width/height/pixelformat (keep_format=0 reverts
@@ -679,28 +787,9 @@ class BridgeManager:
 
     def _release_device_readers(self, device_path: str) -> None:
         """Stop only our curl|ffmpeg writers on this node (never fuser -k / kill OBS)."""
-        for proc_dir in Path("/proc").iterdir():
-            if not proc_dir.name.isdigit():
-                continue
+        for pid, _exe, _argv in _bridge_processes(device_path):
             try:
-                exe = Path(os.readlink(proc_dir / "exe")).name
-            except OSError:
-                continue
-            if exe not in ("ffmpeg", "curl", "acus_driver"):
-                continue
-            try:
-                cmdline = (
-                    (proc_dir / "cmdline")
-                    .read_bytes()
-                    .replace(b"\0", b" ")
-                    .decode(errors="replace")
-                )
-            except OSError:
-                continue
-            if device_path not in cmdline:
-                continue
-            try:
-                os.kill(int(proc_dir.name), signal.SIGTERM)
+                os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
         time.sleep(0.35)
@@ -1020,6 +1109,20 @@ class BridgeManager:
             return True
         return False
 
+    def _spawn_bridge(self, row: StateRow, spawn_cmd: list[str]) -> subprocess.Popen:
+        """Start the bridge process for [row], logging to row.log_file."""
+        with row.log_file.open("w", encoding="utf-8") as log_fh:
+            # The child keeps its own copy of the descriptor; closing ours
+            # avoids leaking one fd per (re)start into the GUI process.
+            proc = subprocess.Popen(
+                spawn_cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        row.pid_file.write_text(str(proc.pid), encoding="utf-8")
+        return proc
+
     def start_bridge(
         self,
         row: StateRow,
@@ -1104,14 +1207,7 @@ class BridgeManager:
                 f"Bridge → {row.device_path} ({row.label}) "
                 f"{row.out_w}x{row.out_h}@{row.fps}"
             )
-        log_fh = row.log_file.open("w", encoding="utf-8")
-        proc = subprocess.Popen(
-            spawn_cmd,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        row.pid_file.write_text(str(proc.pid), encoding="utf-8")
+        proc = self._spawn_bridge(row, spawn_cmd)
         time.sleep(1.5)
 
         alive = proc.poll() is None or self.is_bridge_running(row)
@@ -1132,14 +1228,7 @@ class BridgeManager:
                 self._release_device_readers(row.device_path)
                 self.prepare_loopback_format(row)
                 spawn_cmd = self._bridge_spawn_cmd(row)
-                log_fh = row.log_file.open("w", encoding="utf-8")
-                proc = subprocess.Popen(
-                    spawn_cmd,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                row.pid_file.write_text(str(proc.pid), encoding="utf-8")
+                proc = self._spawn_bridge(row, spawn_cmd)
                 time.sleep(1.5)
                 fmt = self._loopback_format(row.device_path)
                 if fmt is None or (fmt[0], fmt[1]) != (row.out_w, row.out_h):
@@ -1162,14 +1251,7 @@ class BridgeManager:
                     time.sleep(0.5)
                     self.prepare_loopback_format(row)
                     spawn_cmd = self._bridge_spawn_cmd(row)
-                    log_fh = row.log_file.open("w", encoding="utf-8")
-                    proc = subprocess.Popen(
-                        spawn_cmd,
-                        stdout=log_fh,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-                    row.pid_file.write_text(str(proc.pid), encoding="utf-8")
+                    proc = self._spawn_bridge(row, spawn_cmd)
                     time.sleep(1.5)
                     fmt = self._loopback_format(row.device_path)
                     if fmt is None or (fmt[0], fmt[1]) != (row.out_w, row.out_h):
@@ -1279,50 +1361,11 @@ class BridgeManager:
     def _loaded_v4l2_device_count(self) -> int:
         """How many /dev/videoN devices v4l2loopback currently exposes.
 
-        Two sources, in order:
-
-          * ``/sys/module/v4l2loopback/parameters/devices`` (integer): exposed
-            by some dkms versions and gives the module's own device count
-            directly.
-          * Otherwise count the ``/sys/class/video4linux/videoN`` nodes whose
-            backing ``device/driver`` symlink resolves to ``v4l2loopback``.
-            This is the source of truth with auto-assignment (``video_nr``
-            all ``-1``), where it correctly distinguishes our loopback
-            devices from real webcams (``uvcvideo`` etc.).
-
-        The legacy ``parameters/video_nr`` branch was removed: on many dkms
-        builds ``video_nr`` is a fixed-size array (here 8 entries) filled with
-        ``-1`` under auto-assignment, so counting non-negative entries
-        returned 0 even with 10 active devices.
+        Counted from sysfs exactly like :meth:`_kernel_owned_slots` (and
+        ``run.sh::loaded_v4l2_count``) so the count and the allocator can
+        never disagree. Real webcams are never counted.
         """
-        param_devices = Path("/sys/module/v4l2loopback/parameters/devices")
-        if param_devices.is_file():
-            try:
-                return int(param_devices.read_text(encoding="utf-8").strip() or "0")
-            except ValueError:
-                pass
-        base = Path("/sys/class/video4linux")
-        if not base.is_dir():
-            return 0
-        n = 0
-        for entry in base.iterdir():
-            if not entry.name.startswith("video"):
-                continue
-            try:
-                drv = (entry / "device" / "driver").resolve()
-            except OSError:
-                drv = None
-            if drv is not None and drv.name == "v4l2loopback":
-                n += 1
-        if n > 0:
-            return n
-        # Last resort: count nodes with a non-empty name (imprecise — may
-        # include non-loopback devices — but better than 0).
-        return sum(
-            1 for entry in base.iterdir()
-            if entry.name.startswith("video")
-            and (entry / "name").read_text(errors="replace").strip() != ""
-        )
+        return len(self._kernel_owned_slots())
 
     def _ensure_v4l2_node(self, video_nr: int) -> bool:
         """Make sure /dev/videoN exists; create it via mknod if missing.
@@ -1371,82 +1414,41 @@ class BridgeManager:
         return False
 
     def _reassign_into_free_slots(self, ordered: list[StateRow]) -> bool:
-        """Move rows that need a brand-new device into indices the kernel
-        hasn't already handed out. Only used when we cannot unload the
-        module because a third-party consumer is still attached.
+        """Move rows sitting on an index that is not a v4l2loopback slot
+        (orphan node, slot gone after a module reload, …) onto a free
+        loopback slot — no module reload involved.
 
-        Returns True when every row ended up on a slot where ``mknod``
-        succeeded (i.e. the kernel actually owns the node). Returns
-        False when at least one row couldn't be assigned — the caller
-        must then either fall back to a reload-with-spaces or surface a
-        clear error to the user.
-
-        Two cases are handled:
-          * Rows whose video_nr is below the loaded range (the kernel
-            already owns those slots, but our stale orphan at that index
-            might prevent a fresh mknod). We DO NOT bump those rows: the
-            old index is still valid as long as the kernel owns it.
-          * Rows whose video_nr is above the loaded range. The kernel
-            doesn't own those slots yet — the previous mknod left an
-            orphan. We bump the row up to a fresh index, then mknod.
-            If we run out of free indices above the loaded range we
-            return False so the caller can decide between a reload and
-            telling the user to free up /dev/videoN.
+        Rows already on a kernel-owned loopback slot keep their index.
+        Returns False when a row could not be placed because every
+        loopback slot is already held by another row; the caller then
+        surfaces a clear error to the user.
         """
-        loaded = self._loaded_v4l2_device_count()
         owned = self._kernel_owned_slots()
-        taken: set[int] = set()
-        # Off-limits: every sysfs minor that is NOT a v4l2loopback slot
-        # (real webcams — uvcvideo — and the acus driver), so a relocated
-        # row is never parked onto the laptop's physical camera. Loopback
-        # slots themselves are NOT pre-added here: they are candidates, and
-        # the per-row ``new_nr in taken`` below only blocks slots already
-        # reassigned earlier in this same loop or held by another row.
-        for entry in Path("/sys/class/video4linux").glob("video*"):
-            suffix = entry.name.removeprefix("video")
-            if not suffix.isdigit():
-                continue
-            nr = int(suffix)
-            if nr not in owned:
-                taken.add(nr)
-        # Anything reserved by us (so we don't assign two rows the same
-        # slot).
-        for row in ordered:
-            taken.add(row.video_nr)
-
+        # Slots already held by a row sitting on a valid loopback node.
+        taken: set[int] = {
+            row.video_nr
+            for row in ordered
+            if row.video_nr in owned and Path(row.device_path).exists()
+        }
         ok = True
         for row in ordered:
-            path = Path(row.device_path)
-            sysfs = Path(f"/sys/class/video4linux/video{row.video_nr}")
-            needs_move = (
-                row.video_nr >= loaded
-                or not path.exists()
-                or not sysfs.is_dir()
-            )
-            if not needs_move:
+            if row.video_nr in owned and Path(row.device_path).exists():
                 continue
-            # Find the next free index the kernel actually owns (driver
-            # v4l2loopback, sysfs entry present) so mknod succeeds and we
-            # never land on a real webcam.
-            new_nr = max(loaded, row.video_nr)
-            while (
-                new_nr in taken
-                or new_nr not in owned
-                or not Path(f"/sys/class/video4linux/video{new_nr}").is_dir()
-            ):
-                new_nr += 1
-                if new_nr > 255:
-                    self.log(
-                        f"«{row.label}»: nessuno slot V4L2 libero oltre "
-                        f"l'indice {loaded} (modulo non scaricabile)."
-                    )
-                    ok = False
-                    break
-            if not ok:
+            # With auto-assignment the loopback indices are arbitrary (they
+            # are not 0..N-1): pick the lowest loopback slot nobody holds,
+            # never a real webcam.
+            free = [nr for nr in sorted(owned) if nr not in taken]
+            if not free:
+                self.log(
+                    f"«{row.label}»: nessuno slot v4l2loopback libero per "
+                    f"sostituire /dev/video{row.video_nr}."
+                )
+                ok = False
                 break
+            new_nr = free[0]
             self.log(
                 f"«{row.label}» spostato da /dev/video{row.video_nr} "
-                f"a /dev/video{new_nr} (modulo non scaricabile)."
+                f"a /dev/video{new_nr} (slot non valido)."
             )
             row.video_nr = new_nr
             taken.add(new_nr)
@@ -1462,6 +1464,7 @@ class BridgeManager:
             except Exception as exc:  # noqa: BLE001
                 self.log(str(exc))
 
+    @_with_state_lock
     def enable_phone(
         self, phone: PhoneDevice
     ) -> tuple[StateRow, PhoneDevice]:
@@ -1826,6 +1829,8 @@ class BridgeManager:
         path = f"/dev/video{video_nr}"
         if not Path(path).exists():
             return False
+        # OBS, browsers, VLC… open the node with open(): it never appears in
+        # their command line, so look at every process' open descriptors.
         for proc_dir in Path("/proc").iterdir():
             if not proc_dir.name.isdigit():
                 continue
@@ -1833,19 +1838,19 @@ class BridgeManager:
                 exe = Path(os.readlink(proc_dir / "exe")).name
             except OSError:
                 continue
-            # Our own writers — these always open the device, ignore them.
-            if exe in ("acus_driver", "ffmpeg", "curl"):
+            # Our own writers / probes — these open the device, ignore them.
+            if exe in _BRIDGE_WRITER_EXES or exe == "v4l2-ctl":
                 continue
             try:
-                cmdline = (
-                    (proc_dir / "cmdline").read_bytes()
-                    .replace(b"\0", b" ")
-                    .decode(errors="replace")
-                )
+                fds = list((proc_dir / "fd").iterdir())
             except OSError:
-                continue
-            if path in cmdline:
-                return True
+                continue  # process gone or not ours to inspect
+            for fd in fds:
+                try:
+                    if os.readlink(fd) == path:
+                        return True
+                except OSError:
+                    continue
         return False
 
     def _archive_slot_is_free(self, row: StateRow) -> bool:
@@ -1918,36 +1923,16 @@ class BridgeManager:
     def _kernel_owned_slots(self) -> set[int]:
         """Indices of ``/dev/videoN`` slots reserved by v4l2loopback.
 
-        Source of truth is the ``device/driver`` symlink of each
-        ``/sys/class/video4linux/videoN`` node: a slot is "ours" iff its
-        backing driver resolves to ``v4l2loopback``. This correctly
-        excludes real webcams (``uvcvideo`` & co.) and the acus USB driver,
-        so the allocator never lands a phone onto the laptop's physical
-        camera.
+        A slot is "ours" iff :func:`_is_v4l2loopback_node` recognises its
+        sysfs entry. v4l2loopback devices are virtual (no ``device/driver``
+        symlink), so they are identified by their loopback-only attributes
+        (``max_openers``); real webcams (``uvcvideo`` & co.) never match, so
+        the allocator can never land a phone on the laptop's camera.
 
-        We deliberately do NOT parse ``parameters/video_nr`` anymore. Under
-        auto-assignment (modprobe ``devices=N`` with NO ``video_nr``
-        pinning — the only mode that works for N>8 on the dkms in use, whose
-        ``video_nr`` array is fixed at 8 entries) the kernel writes
-        ``-1,-1,…,-1`` into ``video_nr``; filtering ``nr >= 0`` then yields
-        an EMPTY set, and the previous fallback globbed every
-        ``/sys/class/video4linux/video*`` node — webcam minors included —
-        which is how a phone got assigned to /dev/video1 (a real UVC cam)
-        and ffmpeg failed with ``VIDIOC_G_FMT Invalid argument``.
-
-        The driver-symlink pattern mirrors the ALREADY-correct count in
-        :meth:`_loaded_v4l2_device_count` so the allocator and the count
-        cannot disagree.
-
-        Last-resort fallback: if NO slot matched via the driver symlink
-        (older v4l2loopback builds where ``/sys/class/video4linux/videoN/
-        device/driver`` is not exposed, or a transient permissions race
-        during a udev settle) we fall back to every ``videoN`` with a
-        non-empty ``name`` — imprecise (may include non-loopback devices)
-        but better than allocating NOTHING on such systems, mirroring the
-        same fallback in :meth:`_loaded_v4l2_device_count`. On the dkms in
-        use on the developer machine the driver symlink is present, so this
-        branch never runs in practice.
+        We deliberately do NOT parse ``parameters/video_nr``: under
+        auto-assignment (modprobe ``devices=N`` with no ``video_nr``) it is
+        ``-1,-1,…,-1``. There is no "any node with a name" fallback either:
+        it counted real webcams as loopback slots.
         """
         owned: set[int] = set()
         base = Path("/sys/class/video4linux")
@@ -1955,28 +1940,8 @@ class BridgeManager:
             return owned
         for entry in base.glob("video*"):
             token = entry.name.removeprefix("video")
-            if not token.isdigit():
-                continue
-            try:
-                drv = (entry / "device" / "driver").resolve()
-            except OSError:
-                drv = None
-            if drv is not None and drv.name == "v4l2loopback":
+            if token.isdigit() and _is_v4l2loopback_node(entry):
                 owned.add(int(token))
-        if owned:
-            return owned
-        # Last resort: every videoN with a non-empty name. Imprecise but
-        # better than an empty set (which would surface a spurious "raise
-        # V4L2_SLOTS" error) on builds without the driver symlink.
-        for entry in base.glob("video*"):
-            token = entry.name.removeprefix("video")
-            if not token.isdigit():
-                continue
-            try:
-                if (entry / "name").read_text(errors="replace").strip():
-                    owned.add(int(token))
-            except OSError:
-                continue
         return owned
 
     def _owned_slot_upper_bound(self) -> int:
@@ -2079,6 +2044,7 @@ class BridgeManager:
             return nr
         return None
 
+    @_with_state_lock
     def disable_all_phones(self) -> int:
         """Stop every active bridge and FREE the slots it held, returning the
         number of phones stopped.
@@ -2133,6 +2099,7 @@ class BridgeManager:
         self.save_state(rows)
         return stopped
 
+    @_with_state_lock
     def disable_phone(self, label_or_key: str) -> None:
         """Stop the bridge and drop the phone from state. Does not touch modprobe.
 
@@ -2181,6 +2148,7 @@ class BridgeManager:
         if not rows:
             self.log("Nessuna webcam attiva nello state.")
 
+    @_with_state_lock
     def reload_devices(self) -> None:
         """
         Rebuild v4l2loopback from current state without disturbing any
@@ -2348,14 +2316,13 @@ class BridgeManager:
         do NOT unload v4l2loopback: a subsequent re-enable will re-bind
         the same node (or a new one, if the user changed resolution).
 
-        Liveness gate: a transient probe failure (the ADB/USB server
-        hiccups during the GUI's periodic device scan — visible in the
-        log as ``ADB devices found: 0``) makes ``is_phone_streaming`` return
-        False even though our own ``acus_driver``/``ffmpeg`` writer is still
-        alive and feeding the loopback. When that happens we treat the
-        silence as a *probe* failure, NOT a stream failure: the grace timer
-        is reset and the row is kept. The phone is only disabled when the
-        probe fails AND no bridge writer is running.
+        Liveness first: while our own ``acus_driver``/``ffmpeg`` writer is
+        alive the phone IS being served, so the phone is not probed at all
+        (an ACUS probe costs two adb calls plus a full handshake with the
+        phone, every second, for every phone). The phone is probed only
+        once the writer is gone, and disabled only when the probe fails
+        too — a transient probe failure (``ADB devices found: 0`` during a
+        scan) can therefore never disable a live bridge.
         """
         row = rows.get(key)
         if row is None:
@@ -2363,42 +2330,15 @@ class BridgeManager:
         # Archive rows are already retired — never re-test them.
         if "#archive" in (row.key or row.label):
             return False
-        # Phone still streaming: nothing to do (reset offline tracking).
-        if self.is_phone_streaming(row):
-            if offline_since is not None:
-                offline_since.pop(key, None)
-            # Clear the rate-limit marker so the next probe-hiccup logs again.
-            seen = getattr(type(self).watchdog_disable_if_stopped, "_bridge_alive_logged", set())
-            if key in seen:
-                seen = set(seen) - {key}
-                type(self).watchdog_disable_if_stopped._bridge_alive_logged = seen  # type: ignore[attr-defined]
-            return False
-        # Probe said "not streaming". Before deciding the phone is really
-        # gone, check the bridge writer is actually dead: if our own
-        # acus_driver/ffmpeg is still alive and writing frames to the
-        # loopback the phone IS still being served — the probe failure is a
-        # transient ADB/USB hiccup (e.g. mid device-scan), not a stop. Reset
-        # the grace timer and keep the row; never disable a live bridge.
-        bridge_alive = False
         try:
             bridge_alive = self.is_bridge_running(row)
         except Exception:  # noqa: BLE001
             # If we cannot determine liveness, do NOT assume the phone is
-            # dead — keep the row and let the next iteration re-probe.
+            # dead — keep the row and let the next iteration re-check.
             bridge_alive = True
-        if bridge_alive:
-            if offline_since is not None and key in offline_since:
+        if bridge_alive or self.is_phone_streaming(row):
+            if offline_since is not None:
                 offline_since.pop(key, None)
-            # Rate-limit: log the "probe dirty but bridge alive" line once
-            # per entering of this state, not on every watchdog tick.
-            seen = getattr(type(self).watchdog_disable_if_stopped, "_bridge_alive_logged", set())
-            if key not in seen:
-                self.log(
-                    f"Watchdog: «{row.label}» probe sporca ma bridge vivo "
-                    f"({row.stream_url}); non disable."
-                )
-                seen = set(seen) | {key}
-                type(self).watchdog_disable_if_stopped._bridge_alive_logged = seen  # type: ignore[attr-defined]
             return False
         # Phone did not respond and the bridge writer is not running. If we
         # have a grace period, check how long it has been offline.
@@ -2419,15 +2359,31 @@ class BridgeManager:
                 # Still within the grace window — keep waiting.
                 return False
         # Phone went away (or grace period expired): stop the bridge
-        # and drop the row.
-        self.log(
-            f"Watchdog: «{row.label}» non sta più streaming sull'app "
-            f"({row.stream_url}); eseguo disable automatico."
-        )
-        try:
-            self.stop_bridge(row)
-        except Exception as exc:  # noqa: BLE001
-            self.log(f"Watchdog: stop_bridge fallita per {row.label} — {exc}")
+        # and drop the row. ``rows`` is the snapshot the watchdog loaded
+        # before probing: re-read the state under the lock so an Enable /
+        # Disable that ran meanwhile is neither undone nor overwritten.
+        with _STATE_LOCK:
+            current = self.load_state()
+            live_row = current.get(key)
+            if (
+                live_row is None
+                or live_row.stream_url != row.stream_url
+                or live_row.video_nr != row.video_nr
+                or self.is_bridge_running(live_row)
+            ):
+                # Disabled or re-enabled meanwhile: nothing left to do.
+                if offline_since is not None:
+                    offline_since.pop(key, None)
+                return False
+            self.log(
+                f"Watchdog: «{row.label}» non sta più streaming sull'app "
+                f"({row.stream_url}); eseguo disable automatico."
+            )
+            try:
+                self.stop_bridge(live_row)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"Watchdog: stop_bridge fallita per {row.label} — {exc}")
+            current.pop(key, None)
+            self.save_state(current)
         rows.pop(key, None)
-        self.save_state(rows)
         return True

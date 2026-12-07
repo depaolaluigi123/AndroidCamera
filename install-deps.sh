@@ -14,7 +14,8 @@ usage() {
 Usage: ./install-deps.sh [options]
 
 Installs the PC dependencies needed to use phones as OBS webcams:
-  v4l2loopback-dkms, ffmpeg, curl, python3, python3-tk, adb, linux-headers, …
+  v4l2loopback-dkms, v4l-utils, ffmpeg, curl, python3, python3-tk,
+  python3-venv, adb, build-essential, psmisc, linux-headers, …
 
 This script only installs system packages. v4l2loopback is NOT loaded here
 and NOT loaded at OS boot: the module is loaded by run.sh (called by
@@ -56,11 +57,15 @@ HEADERS="linux-headers-$(uname -r)"
 PKGS=(
   v4l2loopback-dkms
   v4l2loopback-utils
+  v4l-utils        # v4l2-ctl: the GUI probes/configures every /dev/videoN with it
   ffmpeg
   curl
   python3
   python3-tk
+  python3-venv     # run.sh creates the GUI's virtualenv
   adb
+  build-essential  # gcc + make + libc headers to build acus_driver
+  psmisc           # fuser: who holds a /dev/videoN open
   "${HEADERS}"
 )
 

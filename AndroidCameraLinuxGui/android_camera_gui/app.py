@@ -596,7 +596,7 @@ class AndroidCameraGui(tk.Tk):
                     self.s.log_enable_all_failed_all.format(total=total)
                 )
 
-        self._run_job(self.s.status_enabling.format(name=f"{total} dispositivi"), job)
+        self._run_job(self.s.status_enabling_all.format(n=total), job)
 
     def disable_selected(self) -> None:
         phone = self._selected_phone()

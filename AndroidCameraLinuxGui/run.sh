@@ -2,18 +2,18 @@
 # Starts the AndroidCamera GUI to connect phones to OBS.
 #
 # This script:
-#   1. Compiles (if missing) the USB Device ACUS -> V4L2 driver.
+#   1. (Re)builds the USB Device ACUS -> V4L2 driver when its sources changed.
 #   2. Loads v4l2loopback with at least V4L2_SLOTS slots (read from .env).
 #      Uses auto-assignment (modprobe devices=N exclusive_caps=0 max_buffers=8,
-#      without video_nr/card_label: the dkms in use has a fixed-size 8-entry
-#      video_nr array, and pinning N>8 would fail with EINVAL). If the module
-#      already has >= N of our slots it does nothing; if it has fewer it
-#      unloads and reloads with N; if it cannot be unloaded (OBS/VLC holds
-#      a /dev/videoN open) it blocks with an error, because without the
+#      without video_nr/card_label). v4l2loopback 0.12.x creates at most
+#      MAX_DEVICES (8) devices per load: V4L2_SLOTS is clamped to that limit.
+#      If the module already has >= N of our slots it does nothing; if it has
+#      fewer it unloads and reloads with N; if it cannot be unloaded (OBS/VLC
+#      holds a /dev/videoN open) it blocks with an error, because without the
 #      required slots the program cannot function.
 #      Requires root privileges (sudo), but the "already enough slots" path
-#      does not request elevation. "Our" = device whose driver in
-#      /sys/class/video4linux is v4l2loopback (real webcams do not count).
+#      does not request elevation. "Our" = v4l2loopback device in
+#      /sys/class/video4linux (real webcams do not count).
 #   3. Prepares the venv and launches the Python GUI.
 #
 # V4L2_SLOTS comes from the environment (run-linux-gui.sh sources .env) or
@@ -30,11 +30,19 @@ if [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/platform-tools" ]]; then
   export PATH="${ANDROID_HOME}/platform-tools:${PATH}"
 fi
 
-# Compile the USB Device driver (ACUS → V4L2) if missing.
+# Build the USB Device driver (ACUS → V4L2). make only recompiles when the
+# sources are newer than bin/acus_driver, so an updated acus_driver.c is
+# never silently ignored in favour of a stale binary.
 DRIVER_DIR="${ROOT}/AndroidCameraUsbDriver"
-if [[ -f "${DRIVER_DIR}/Makefile" && ! -x "${DRIVER_DIR}/bin/acus_driver" ]]; then
-  echo "Building AndroidCameraUsbDriver…"
-  make -C "${DRIVER_DIR}"
+if [[ -f "${DRIVER_DIR}/Makefile" ]]; then
+  if ! make --no-print-directory -s -C "${DRIVER_DIR}"; then
+    if [[ -x "${DRIVER_DIR}/bin/acus_driver" ]]; then
+      echo "Warning: rebuilding acus_driver failed; using the existing binary." >&2
+    else
+      echo "Error: cannot build acus_driver (install build-essential: ./install-deps.sh)." >&2
+      exit 1
+    fi
+  fi
 fi
 export ACUS_DRIVER="${ACUS_DRIVER:-${DRIVER_DIR}/bin/acus_driver}"
 
@@ -51,17 +59,22 @@ export ACUS_DRIVER="${ACUS_DRIVER:-${DRIVER_DIR}/bin/acus_driver}"
 # FIXED-SIZE 8-entry video_nr array, and pinning N>8 would fail with EINVAL.
 # With auto-assignment it is the /dev/videoN indices that the kernel chooses
 # (may include /dev/video0): the GUI does not depend on pinned indices
-# because it reallocates the /dev/videoN per-phone via mknod. See README.md
-# and comandi-linux.md.
+# because it picks the slots by reading /sys/class/video4linux. See
+# README.md and comandi-linux.md.
 #
-# Logic of ensure_v4l2_slots:
+# Module limit: v4l2loopback 0.12.x (Debian 12) silently clamps devices=N to
+# its compile-time MAX_DEVICES (8; dmesg: "number of devices is limited
+# to: 8"). The limit equals the length of the parameters/video_nr array, so
+# V4L2_SLOTS is clamped to it: asking for more could never succeed and would
+# reload the module (sudo + no consumer allowed) at every launch.
+#
+# Logic of ensure_v4l2_slots (want = min(V4L2_SLOTS, module limit)):
 #   * have >= want → no-op (no sudo prompt): the happy path.
 #   * have == 0    → modprobe devices=N.
 #   * 0 < have < want → modprobe -r then modprobe devices=N; if unloading
 #                      fails (module busy) → error + block.
-# The "have" count is aligned with bridge.py::_loaded_v4l2_device_count
-# (devices → driver-symlink in sysfs → name not empty) so run.sh and the GUI
-# cannot disagree.
+# The "have" count is aligned with bridge.py::_loaded_v4l2_device_count so
+# run.sh and the GUI cannot disagree.
 
 # Reads V4L2_SLOTS from the environment (if present and valid) or from .env
 # in the repo root, safely (without sourcing it: .env may contain other
@@ -106,70 +119,47 @@ read_v4l2_slots_from_env() {
 # Counts how many v4l2loopback devices are currently active (NOT real
 # webcams like uvcvideo & similar). No root needed: sysfs reads only.
 #
-# Fallback order:
-#  1. /sys/module/v4l2loopback/parameters/devices  (integer) -- dkms
-#     versions that expose this parameter (the value is the module's total
-#     count).
-#  2. Count the /sys/class/video4linux/videoN nodes whose symlink
-#     device/driver points to v4l2loopback -- this is the source of truth
-#     even with auto-assignment (video_nr all -1), because it distinguishes
-#     our devices from real webcams. Aligned with bridge.py::_loaded_v4l2_device_count.
-#  3. Last resort: count videoN with non-empty name (imprecise, but better
-#     than 0).
-#
-# NOTE: the old branch that counted >=0 in parameters/video_nr has been
-# removed. On many dkms video_nr is a fixed-size array (here 8 entries)
-# filled with -1 when the module uses auto-assignment: counting non-negatives
-# would yield 0 even with 10 devices active.
+# v4l2loopback devices are *virtual* (/sys/devices/virtual/video4linux):
+# they have NO device/driver symlink, so that symlink cannot identify them.
+# They expose loopback-only sysfs attributes instead (max_openers, buffers,
+# format), which real webcams never have. The driver symlink is still
+# accepted in case a build exposes it. Aligned with
+# bridge.py::_is_v4l2loopback_node.
 loaded_v4l2_count() {
   if [[ ! -d /sys/module/v4l2loopback ]]; then
     echo 0; return
   fi
-  local _f
-  _f="/sys/module/v4l2loopback/parameters/devices"
-  if [[ -r "${_f}" ]]; then
-    local _d
-    _d="$(cat "${_f}" 2>/dev/null || echo '')"
-    _d="${_d:-0}"
-    if [[ "${_d}" =~ ^[0-9]+$ ]]; then
-      echo "${_d}"; return
+  local _n=0 _e _drv
+  for _e in /sys/class/video4linux/video*; do
+    [[ -e "${_e}" ]] || continue
+    [[ "${_e##*/}" =~ ^video[0-9]+$ ]] || continue
+    if [[ -e "${_e}/max_openers" ]]; then
+      _n=$((_n + 1))
+      continue
     fi
-  fi
-  # Source of truth: count videoN whose driver is v4l2loopback.
-  local _base="/sys/class/video4linux"
-  if [[ -d "${_base}" ]]; then
-    local _n=0 _e _drv
-    for _e in "${_base}"/*; do
-      [[ -e "${_e}" ]] || continue
-      [[ "${_e##*/}" =~ ^video[0-9]+$ ]] || continue
-      _drv=""
-      if _drv="$(readlink -f "${_e}/device/driver" 2>/dev/null)"; then
-        _drv="${_drv##*/}"
-        if [[ "${_drv}" == "v4l2loopback" ]]; then
-          _n=$((_n + 1))
-          continue
-        fi
-      fi
-    done
-    if (( _n > 0 )); then
-      echo "${_n}"; return
+    _drv="$(readlink -f "${_e}/device/driver" 2>/dev/null || true)"
+    if [[ "${_drv##*/}" == "v4l2loopback" ]]; then
+      _n=$((_n + 1))
     fi
-    # Last resort: count videoN with non-empty name.
-    local _name
-    for _e in "${_base}"/*; do
-      [[ -e "${_e}" ]] || continue
-      [[ "${_e##*/}" =~ ^video[0-9]+$ ]] || continue
-      _name=""
-      if [[ -r "${_e}/name" ]]; then
-        _name="$(cat "${_e}/name" 2>/dev/null || echo '')"
-      fi
-      if [[ -n "${_name}" ]]; then
-        _n=$((_n + 1))
-      fi
-    done
-    echo "${_n}"; return
+  done
+  echo "${_n}"
+}
+
+# Most devices one load of the module can create (0 = unknown, e.g. module
+# not loaded): the length of the per-device parameter array video_nr, i.e.
+# the compile-time MAX_DEVICES.
+module_max_devices() {
+  local _f=/sys/module/v4l2loopback/parameters/video_nr _v
+  if [[ ! -r "${_f}" ]]; then
+    echo 0; return
   fi
-  echo 0
+  _v="$(cat "${_f}" 2>/dev/null || true)"
+  if [[ -z "${_v}" ]]; then
+    echo 0; return
+  fi
+  local -a _arr
+  IFS=',' read -r -a _arr <<< "${_v}"
+  echo "${#_arr[@]}"
 }
 
 # NOTE: We do NOT pin /dev/videoN with modprobe video_nr= / card_label=.
@@ -218,8 +208,15 @@ MSG
 # loopback devices do not count.
 ensure_v4l2_slots() {
   local want="${V4L2_SLOTS}"
-  local have
+  local have max
   have="$(loaded_v4l2_count)"
+  max="$(module_max_devices)"
+  if (( max > 0 && want > max )); then
+    echo "Note: this v4l2loopback build creates at most ${max} devices; using ${max} slot(s) instead of V4L2_SLOTS=${want}." >&2
+    want="${max}"
+  fi
+  # The GUI child must agree on the (possibly clamped) number of slots.
+  export V4L2_SLOTS="${want}"
 
   if (( have >= want )); then
     echo "v4l2loopback already loaded with ${have} slot(s) (>= ${want}): nothing to do."
@@ -242,13 +239,7 @@ MSG
       exit 1
     fi
     sleep 0.3
-    local after
-    after="$(loaded_v4l2_count)"
-    if (( after < want )); then
-      echo "Error: loaded only ${after} slot(s) of ${want} requested." >&2
-      exit 1
-    fi
-    echo "v4l2loopback loaded with ${after} slot(s)."
+    check_loaded_slots "${want}"
     return
   fi
 
@@ -278,13 +269,26 @@ MSG
     exit 1
   fi
   sleep 0.3
-  local after
+  check_loaded_slots "${want}"
+}
+
+# After a (re)load: verify the slot count. Fewer slots than requested only
+# because of the module limit (detectable once the module is loaded) is a
+# warning: the GUI runs with the slots that exist.
+check_loaded_slots() {
+  local want="$1" after max
   after="$(loaded_v4l2_count)"
+  max="$(module_max_devices)"
   if (( after < want )); then
-    echo "Error: reloaded only ${after} slot(s) of ${want} requested." >&2
-    exit 1
+    if (( max > 0 && after >= max )); then
+      echo "Note: v4l2loopback created ${after} slot(s), its maximum; V4L2_SLOTS=${want} reduced to ${after}." >&2
+      export V4L2_SLOTS="${after}"
+    else
+      echo "Error: loaded only ${after} slot(s) of ${want} requested." >&2
+      exit 1
+    fi
   fi
-  echo "v4l2loopback reloaded with ${after} slot(s)."
+  echo "v4l2loopback loaded with ${after} slot(s)."
 }
 
 read_v4l2_slots_from_env
@@ -297,26 +301,37 @@ ensure_v4l2_slots
 #    ``python3-venv``).
 VENV_DIR="${DIR}/.venv"
 VENV_PY="${VENV_DIR}/bin/python3"
+# Private scratch file for pip/venv errors (a fixed /tmp name could be
+# pre-created by another user).
+ERR_LOG="$(mktemp -t androidcamera-setup.XXXXXX)"
+trap 'rm -f "${ERR_LOG}"' EXIT
+
+# Upgrade pip in the venv (necessary on Debian/Ubuntu where pip is old and
+# blocks installing recent wheels like Pillow). Needs the network, so it is
+# done only when the venv is created or Pillow has to be (re)installed —
+# not at every launch.
+upgrade_pip() {
+  echo "Upgrading pip in the venv…"
+  "${VENV_PY}" -m pip install --quiet --disable-pip-version-check --upgrade pip \
+    || echo "Warning: pip upgrade failed, proceeding with dependency install anyway."
+}
+
 if [[ ! -x "${VENV_PY}" ]]; then
   if ! command -v python3 >/dev/null 2>&1; then
     echo "Error: python3 not found in PATH" >&2
     exit 1
   fi
   echo "Creating venv in ${VENV_DIR}…"
-  if ! python3 -m venv "${VENV_DIR}" 2>/tmp/androidcamera-venv.err; then
-    cat /tmp/androidcamera-venv.err >&2
+  if ! python3 -m venv "${VENV_DIR}" 2>"${ERR_LOG}"; then
+    cat "${ERR_LOG}" >&2
     echo "" >&2
     echo "Error: could not create the venv." >&2
     echo "Install the venv module (Debian/Ubuntu: sudo apt install python3-venv)" >&2
     exit 1
   fi
+  # 2) Fresh venv: bring pip up to date before the first install.
+  upgrade_pip
 fi
-
-# 2) Upgrade pip in the venv (necessary on Debian/Ubuntu where pip is
-#    old and blocks installing recent wheels like Pillow).
-echo "Upgrading pip in the venv…"
-"${VENV_PY}" -m pip install --quiet --disable-pip-version-check --upgrade pip \
-  || echo "Warning: pip upgrade failed, proceeding with dependency install anyway."
 
 # 3) Install ALL dependencies listed in requirements.txt. Without
 #    Pillow the "In-app preview" window shows a black Canvas; here
@@ -325,8 +340,8 @@ echo "Upgrading pip in the venv…"
 REQ_FILE="${DIR}/requirements.txt"
 if [[ -f "${REQ_FILE}" ]]; then
   echo "Installing Python dependencies from ${REQ_FILE}…"
-  if ! "${VENV_PY}" -m pip install --disable-pip-version-check -r "${REQ_FILE}" 2>/tmp/androidcamera-pip.err; then
-    cat /tmp/androidcamera-pip.err >&2
+  if ! "${VENV_PY}" -m pip install --disable-pip-version-check -r "${REQ_FILE}" 2>"${ERR_LOG}"; then
+    cat "${ERR_LOG}" >&2
     echo "" >&2
     echo "Error: could not install the Python dependencies." >&2
     echo "Check the network connection and permissions, then restart." >&2
@@ -345,8 +360,9 @@ fi
 #    help with debugging.
 if ! "${VENV_PY}" -c "from PIL import Image, ImageTk" >/dev/null 2>&1; then
   echo "Pillow not importable in the venv, retrying the install…"
-  if ! "${VENV_PY}" -m pip install --disable-pip-version-check Pillow 2>/tmp/androidcamera-pillow.err; then
-    cat /tmp/androidcamera-pillow.err >&2
+  upgrade_pip
+  if ! "${VENV_PY}" -m pip install --disable-pip-version-check Pillow 2>"${ERR_LOG}"; then
+    cat "${ERR_LOG}" >&2
     echo "" >&2
     echo "Error: could not install Pillow." >&2
     echo "The «In-app preview» window will not work without Pillow." >&2
@@ -378,4 +394,7 @@ find "${DIR}/android_camera_gui" -type d -name '__pycache__' -prune -exec rm -rf
 # load it — it always recompiles from current .py sources. The ~1s startup
 # cost is acceptable compared to a NameError spread by the watchdog.
 export PYTHONDONTWRITEBYTECODE=1
+# exec replaces this shell: the EXIT trap would never run, clean up now.
+rm -f "${ERR_LOG}"
+trap - EXIT
 exec "${VENV_PY}" -B -m android_camera_gui "$@"

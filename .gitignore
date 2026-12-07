@@ -5,3 +5,5 @@
 /AndroidCameraLinuxGui/.venv
 /AndroidCameraUsbDriver/bin
 /Releases
+/dist
+/build

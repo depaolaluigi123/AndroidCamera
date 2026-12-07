@@ -156,13 +156,8 @@ def allocate_video_nr(label: str, used: dict[str, int]) -> int:
     nor already live under /sys/class/video4linux (so we never collide
     with the laptop webcam, other loopbacks, etc.).
 
-    We start from ``/dev/video`` :data:`START_VIDEO_NR` (default 1) so
-    the always-present ``/dev/video0`` is left alone — on most machines
-    ``/dev/video0`` is the built-in webcam, and on machines that ship
-    Iriun / DroidCam / OBS virtual cameras ``/dev/video1`` is often the
-    first virtual sink. By leaving ``/dev/video0`` untouched we keep the
-    OS-level default camera available to other applications, even when
-    the phone is the only thing plugged in via USB debug.
+    We start from ``/dev/video`` :data:`START_VIDEO_NR` (0); indices
+    already live in sysfs (e.g. the built-in webcam) are skipped.
     """
     if label in used:
         return used[label]

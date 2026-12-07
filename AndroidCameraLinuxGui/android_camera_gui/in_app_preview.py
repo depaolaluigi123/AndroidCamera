@@ -33,6 +33,7 @@ from .models import PhoneDevice
 from . import acus_preview_proxy
 from .discovery import verify_endpoint
 from .bridge import BridgeManager
+from .preview_jpeg_encoder import i420_to_image
 
 LogFn = Callable[[str], None]
 
@@ -41,6 +42,14 @@ try:  # Pillow optional dependency for the in-app preview canvas.
     _HAS_PIL = True
 except Exception:  # pragma: no cover
     _HAS_PIL = False
+
+
+def _int_header(resp, name: str) -> int:
+    """Integer value of an HTTP response header, 0 when absent/invalid."""
+    try:
+        return max(0, int(resp.headers.get(name) or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def has_pillow() -> bool:
@@ -206,12 +215,11 @@ class InAppPreviewWindow:
         self.phone = live
 
         # When the phone is in ACUS (USB Device) mode and the
-        # v4l2loopback bridge is already running (OBS or another
-        # consumer has the /dev/videoN open), we must NOT open a
-        # second ACUS connection to the phone — the phone accepts
-        # only one client per port, so the hub would time out.
-        # Instead we read frames from the already-running bridge's
-        # /dev/videoN node via ffmpeg.
+        # v4l2loopback bridge is already running, we do NOT open a
+        # second ACUS connection to the phone: the phone sends every
+        # frame to every client, so a second connection doubles the
+        # USB traffic. Instead we read frames from the already-running
+        # bridge's /dev/videoN node via ffmpeg.
         bridge = BridgeManager(log=self.log)
         running, device_path = bridge.status_for(
             self.phone.info.device_name
@@ -304,15 +312,14 @@ class InAppPreviewWindow:
           * V4L2 fallback: when the ACUS bridge is already running
             (e.g. OBS holds the device) we read frames from the
             existing /dev/videoN node via ffmpeg instead of opening
-            a second ACUS connection to the phone (which would fail
-            because the phone accepts only one client per port).
+            a second ACUS connection to the phone (the phone would send
+            every frame twice over the cable).
 
-        The worker thread decodes the JPEG, scales the image down to
-        the current canvas size, and re-encodes it as PNG. Tk only
-        builds a PhotoImage from PNG bytes — no JPEG decode on the
-        UI thread. A single ``self._latest_payload`` slot stores the
-        most recently produced PNG so the main thread can drop stale
-        work without ever blocking on a slow decode.
+        The worker thread decodes the frame (JPEG, or planar I420 for
+        YUV streams) and scales it down to the current canvas size. A
+        single ``self._latest_frame`` slot stores the most recently
+        produced image so the main thread can drop stale work without
+        ever blocking on a slow decode.
         """
         if self._hub is not None:
             self._acus_reader_loop()
@@ -327,8 +334,7 @@ class InAppPreviewWindow:
         Uses ffmpeg's v4l2 demuxer to pull MJPEG frames from the
         loopback device that the C driver bridge already owns.
         This avoids opening a second ACUS connection to the phone
-        (which would fail because the phone accepts only one client
-        per port when the bridge is active).
+        (which would double the USB traffic while the bridge is active).
 
         ffmpeg's ``-f mjpeg -`` muxer concatenates raw JPEG frames back
         to back (no multipart boundaries), so we split on JPEG SOI /
@@ -359,10 +365,11 @@ class InAppPreviewWindow:
         ]
         self.log(f"In-app preview V4L2 reader avviato su {device}")
         try:
+            # stderr is never read: a PIPE could fill up and stall ffmpeg.
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
             )
         except FileNotFoundError:
             self.log(
@@ -378,7 +385,9 @@ class InAppPreviewWindow:
         EOI = b"\xff\xd9"
         try:
             while not self._stop_reader.is_set():
-                chunk = proc.stdout.read(65536)
+                # read1: return what is available instead of waiting for
+                # a full 64 KB (several frames of latency at low bitrates).
+                chunk = proc.stdout.read1(65536)
                 if not chunk:
                     # ffmpeg exited or device disconnected.
                     break
@@ -456,10 +465,12 @@ class InAppPreviewWindow:
         if not url:
             return
         MAX_HTTP_RETRIES = 3
-        # Track measured dimensions for the status bar.
+        # Frame size of the stream: the phone sends ``width x height``
+        # frames (also announced in the X-Width / X-Height headers), which
+        # can differ from the configured output size.
         info: dict = {
-            "width": self.phone.info.output_width,
-            "height": self.phone.info.output_height,
+            "width": self.phone.info.width,
+            "height": self.phone.info.height,
         }
         retry_count = 0
         while not self._stop_reader.is_set():
@@ -495,7 +506,10 @@ class InAppPreviewWindow:
                 if "multipart" in content_type:
                     self._http_mjpeg_loop(resp, info)
                 else:
-                    self._http_raw_loop(resp, info)
+                    raw_info = dict(info)
+                    raw_info["width"] = _int_header(resp, "X-Width") or info["width"]
+                    raw_info["height"] = _int_header(resp, "X-Height") or info["height"]
+                    self._http_raw_loop(resp, raw_info)
             except Exception as exc:  # noqa: BLE001
                 if not self._stop_reader.is_set():
                     self.log(f"In-app preview HTTP read failed: {exc}")
@@ -546,14 +560,15 @@ class InAppPreviewWindow:
                 self._on_frame(info_payload, frame)
 
     def _http_raw_loop(self, resp, info: dict) -> None:
-        """Decode a raw I420 stream into JPEG frames for the Tk canvas.
+        """Split a raw I420 stream into frames for the Tk canvas.
 
-        Tk cannot display raw I420 — we need an RGB bitmap. Convert
-        each chunk to RGB via Pillow before showing.
+        Tk cannot display raw I420: ``_on_frame`` converts every frame
+        to RGB (already scaled to the canvas) on this worker thread.
         """
-        width = max(1, int(info.get("width") or self.phone.info.output_width))
-        height = max(1, int(info.get("height") or self.phone.info.output_height))
+        width = max(1, int(info.get("width") or self.phone.info.width))
+        height = max(1, int(info.get("height") or self.phone.info.height))
         frame_size = width * height * 3 // 2
+        info_payload = {"width": width, "height": height, "format": "YUV"}
         buf = b""
         while not self._stop_reader.is_set():
             chunk = resp.read(frame_size - len(buf))
@@ -564,19 +579,7 @@ class InAppPreviewWindow:
                 continue
             payload = buf[:frame_size]
             buf = buf[frame_size:]
-            # Convert I420 → RGB on the worker thread so we don't pay the
-            # cost in the Tk main loop. The result is a PIL Image that
-            # ``_on_frame`` stores for the main thread to display.
-            try:
-                img = Image.frombytes("YCbCr", (width, height), payload)
-                rgb = img.convert("RGB")
-                info_payload = dict(info)
-                info_payload["format"] = "YUV"
-                self._on_frame(info_payload, rgb)
-            except Exception as exc:  # noqa: BLE001
-                if not self._stop_reader.is_set():
-                    self.log(f"In-app preview YUV decode failed: {exc}")
-                continue
+            self._on_frame(info_payload, payload)
 
     def _on_frame(self, info: dict, frame: bytes) -> None:
         if self._closed:
@@ -592,11 +595,11 @@ class InAppPreviewWindow:
 
         fmt = info.get("format", "")
         if fmt == "YUV":
-            # _http_raw_loop already converted I420 → RGB on the
-            # worker thread. The result is a PIL Image that we pass
-            # directly to the Tk main thread — no JPEG/PNG decode
-            # needed.
-            self._latest_frame = frame
+            # Raw planar I420 (ACUS hub or HTTP /stream.video): convert
+            # to RGB at canvas size on the worker thread.
+            self._latest_frame = self._prepare_i420(
+                frame, self._last_width, self._last_height
+            )
         else:
             # JPEG (or fallback): decode + resize on the worker thread.
             self._latest_frame = self._prepare_payload(frame)
@@ -615,6 +618,29 @@ class InAppPreviewWindow:
                 # Window destroyed mid-flight — drop the frame quietly.
                 self._pending_draw = False
 
+    def _fit_to_canvas(self, iw: int, ih: int) -> tuple[int, int]:
+        """Largest size with the iw:ih aspect ratio that fits the canvas."""
+        cw, ch = self._canvas_size
+        cw = max(cw, 320)
+        ch = max(ch, 240)
+        scale = min(cw / iw, ch / ih) if iw and ih else 1.0
+        return max(1, int(iw * scale)), max(1, int(ih * scale))
+
+    def _prepare_i420(self, frame: bytes, width: int, height: int) -> Image.Image | None:
+        """Convert one I420 frame to an RGB image at canvas size (worker)."""
+        img = None
+        if width > 0 and height > 0:
+            img = i420_to_image(
+                frame, width, height, size=self._fit_to_canvas(width, height)
+            )
+        if img is None and not self._placeholder_drawn:
+            self.log(
+                f"In-app preview YUV decode failed: {len(frame)} bytes "
+                f"for a {width}x{height} I420 frame"
+            )
+            self._placeholder_drawn = True
+        return img
+
     def _prepare_payload(self, frame: bytes) -> Image.Image | None:
         """Decode + downscale + convert a frame to RGB on the worker.
 
@@ -629,12 +655,11 @@ class InAppPreviewWindow:
         try:
             img = Image.open(__import__("io").BytesIO(frame))
             img.load()
-            cw, ch = self._canvas_size
-            cw = max(cw, 320)
-            ch = max(ch, 240)
             iw, ih = img.size
-            scale = min(cw / iw, ch / ih) if iw and ih else 1.0
-            target = (max(1, int(iw * scale)), max(1, int(ih * scale)))
+            # The decoded size is the real frame size (the stream info
+            # may only carry the configured output size).
+            self._last_width, self._last_height = iw, ih
+            target = self._fit_to_canvas(iw, ih)
             if target != (iw, ih):
                 # BILINEAR is the cheapest filter that doesn't make the
                 # preview look like Minecraft. We don't need LANCZOS
@@ -731,6 +756,18 @@ class InAppPreviewWindow:
             return
         self._closed = True
         self._stop_reader.set()
+        # Stop the preview proxy: for ACUS its hub holds a connection to
+        # the phone that would otherwise keep receiving every frame until
+        # the GUI exits. Done off the Tk thread (httpd.shutdown blocks
+        # for up to one poll interval).
+        proxy, self._proxy, self._hub = self._proxy, None, None
+        if proxy is not None:
+            threading.Thread(
+                target=acus_preview_proxy.release_proxy,
+                args=(proxy,),
+                name="in-app-preview-release",
+                daemon=True,
+            ).start()
         # For HTTP transport, the reader loop is blocked in urlopen().
         # Setting _closed makes the next loop iteration bail out, but we
         # also want the socket to close ASAP so the worker thread doesn't

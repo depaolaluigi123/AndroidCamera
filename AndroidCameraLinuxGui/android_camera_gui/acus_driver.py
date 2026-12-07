@@ -87,23 +87,34 @@ def probe(serial: str, port: int, timeout: float = 2.0) -> dict | None:
     Returns a probe dict (deviceName, width, height, fps, rotation, format,
     jpegQuality, protocol_version, jpeg_supported), or None when the phone
     is not reachable / not speaking the supported version.
+
+    The probe uses its own adb-allocated host port (removed afterwards):
+    re-pointing the shared host port ``port`` would hijack it from another
+    phone that streams on the same device port.
     """
     from .adb_tools import AdbClient
 
     client = AdbClient()
+    host_port = client.forward_auto(serial, port)
+    own_forward = host_port is not None
+    if host_port is None:
+        # adb without tcp:0 support: legacy shared mapping host:port → device:port.
+        if client.forward(serial, port):
+            host_port = port
+        else:
+            existing = client.list_forwards(serial)
+            matching = [hp for hp, dp in existing if dp == port]
+            if not matching:
+                return None
+            host_port = matching[0]
     try:
-        client.forward_remove(serial, port)
-    except Exception:
-        pass
-    if not client.forward(serial, port):
-        existing = client.list_forwards(serial)
-        matching = [(hp, dp) for hp, dp in existing if dp == port]
-        if not matching:
-            return None
-        host_port = matching[0][0]
-    else:
-        host_port = port
+        return _probe_handshake(host_port, timeout)
+    finally:
+        if own_forward:
+            client.forward_remove(serial, host_port)
 
+
+def _probe_handshake(host_port: int, timeout: float) -> dict | None:
     attempt_timeout = min(timeout, 1.0)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
