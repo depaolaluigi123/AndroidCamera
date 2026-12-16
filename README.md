@@ -1,6 +1,12 @@
-# AndroidCamera
+<p align="center">
+  <img src="readme-images/icon.png" width="128" height="128" alt="AndroidCamera icon">
+</p>
 
-Project to use one or more Android phones' cameras as a V4L2 webcam on Linux (OBS).
+<h1 align="center">AndroidCamera</h1>
+
+<p align="center">
+  Project to use one or more Android phones' cameras as a V4L2 webcam on Linux (OBS).
+</p>
 
 ```
 AndroidCamera/                 ← this folder (parent repo)
@@ -22,6 +28,43 @@ AndroidCamera/                 ← this folder (parent repo)
 
 - App: see [AndroidCamera/README.md](AndroidCamera/README.md)
 - GUI: `./run-linux-gui.sh` (or see [AndroidCameraLinuxGui/README.md](AndroidCameraLinuxGui/README.md))
+
+## Screenshots
+
+<div align="center">
+
+<table align="center">
+<tr>
+<td align="center"><a href="readme-images/main.png"><img src="readme-images/main.png" width="320" alt="Main screen"></a></td>
+<td align="center"><a href="readme-images/controls-and-modes.png"><img src="readme-images/controls-and-modes.png" width="320" alt="Controls and connection modes"></a></td>
+</tr>
+<tr>
+<td align="center">Camera selection and live preview</td>
+<td align="center">Flash, fullscreen, manual focus/ISO, rotate 180° and connection modes</td>
+</tr>
+<tr>
+<td align="center"><a href="readme-images/stream-settings.png"><img src="readme-images/stream-settings.png" width="320" alt="Stream settings"></a></td>
+<td align="center"><a href="readme-images/service-running.png"><img src="readme-images/service-running.png" width="320" alt="Service running"></a></td>
+</tr>
+<tr>
+<td align="center">Resolution, FPS, orientation, stream format, JPEG quality and name</td>
+<td align="center">Active webcam service with OBS setup</td>
+</tr>
+<tr>
+<td colspan="2" align="center"><a href="readme-images/gui-wifi-enabled.png"><img src="readme-images/gui-wifi-enabled.png" width="640" alt="Linux GUI with Wi-Fi camera enabled"></a></td>
+</tr>
+<tr>
+<td colspan="2" align="center">Linux GUI: phone connected over Wi‑Fi and webcam enabled</td>
+</tr>
+<tr>
+<td colspan="2" align="center"><a href="readme-images/gui-preview.png"><img src="readme-images/gui-preview.png" width="640" alt="Linux GUI with in-app camera preview"></a></td>
+</tr>
+<tr>
+<td colspan="2" align="center">Linux GUI with in-app preview of the active camera</td>
+</tr>
+</table>
+
+</div>
 
 ## System packages required (Linux PC)
 

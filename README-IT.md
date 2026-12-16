@@ -1,6 +1,12 @@
-# AndroidCamera
+<p align="center">
+  <img src="readme-images/icon.png" width="128" height="128" alt="Icona AndroidCamera">
+</p>
 
-Progetto per usare le telecamere di uno o più telefoni Android come webcam V4L2 su Linux (OBS).
+<h1 align="center">AndroidCamera</h1>
+
+<p align="center">
+  Progetto per usare le telecamere di uno o più telefoni Android come webcam V4L2 su Linux (OBS).
+</p>
 
 ```
 AndroidCamera/                 ← questa cartella (repo genitore)
@@ -22,6 +28,43 @@ AndroidCamera/                 ← questa cartella (repo genitore)
 
 - App: vedi [AndroidCamera/README.md](AndroidCamera/README.md)
 - GUI: `./run-linux-gui.sh` (o vedi [AndroidCameraLinuxGui/README.md](AndroidCameraLinuxGui/README.md))
+
+## Schermate
+
+<div align="center">
+
+<table align="center">
+<tr>
+<td align="center"><a href="readme-images/main.png"><img src="readme-images/main.png" width="320" alt="Schermata principale"></a></td>
+<td align="center"><a href="readme-images/controls-and-modes.png"><img src="readme-images/controls-and-modes.png" width="320" alt="Controlli e modalità di collegamento"></a></td>
+</tr>
+<tr>
+<td align="center">Scelta fotocamera e anteprima live</td>
+<td align="center">Flash, schermo intero, fuoco manuale/ISO, rotazione 180° e modalità di collegamento</td>
+</tr>
+<tr>
+<td align="center"><a href="readme-images/stream-settings.png"><img src="readme-images/stream-settings.png" width="320" alt="Impostazioni stream"></a></td>
+<td align="center"><a href="readme-images/service-running.png"><img src="readme-images/service-running.png" width="320" alt="Servizio attivo"></a></td>
+</tr>
+<tr>
+<td align="center">Risoluzione, FPS, orientamento, formato stream, qualità JPEG e nome</td>
+<td align="center">Servizio webcam attivo con configurazione OBS</td>
+</tr>
+<tr>
+<td colspan="2" align="center"><a href="readme-images/gui-wifi-enabled.png"><img src="readme-images/gui-wifi-enabled.png" width="640" alt="GUI Linux con telecamera Wi‑Fi abilitata"></a></td>
+</tr>
+<tr>
+<td colspan="2" align="center">GUI Linux: telefono collegato via Wi‑Fi e webcam abilitata</td>
+</tr>
+<tr>
+<td colspan="2" align="center"><a href="readme-images/gui-preview.png"><img src="readme-images/gui-preview.png" width="640" alt="GUI Linux con anteprima in-app della telecamera"></a></td>
+</tr>
+<tr>
+<td colspan="2" align="center">GUI Linux con anteprima in-app della telecamera attiva</td>
+</tr>
+</table>
+
+</div>
 
 ## Pacchetti necessari (PC Linux)
 
