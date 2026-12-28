@@ -4,7 +4,7 @@
 The archive holds only what is needed to run the Linux GUI from source
 (run-linux-gui.sh creates the virtual environment): the GUI, the USB driver
 sources it builds, the install and launch scripts and the .env settings, plus
-the two simplified READMEs. Standard library only.
+the simplified README (English and Italian). Standard library only.
 """
 import sys
 import time
@@ -39,7 +39,6 @@ def collect():
         for src in (ROOT / "AndroidCameraUsbDriver" / sub).glob(pattern):
             files[src.relative_to(ROOT).as_posix()] = src
     files["README.md"] = ROOT / "script" / "python" / "README.md"
-    files["README-IT.md"] = ROOT / "script" / "python" / "README-IT.md"
 
     missing = [str(p) for p in files.values() if not p.is_file()]
     if missing:
